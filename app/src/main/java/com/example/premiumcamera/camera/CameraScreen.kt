@@ -159,11 +159,18 @@ fun CameraScreen() {
             }
 
             override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
-                seamlessBackend?.updatePreviewSurface(null, 0, 0)
-                smoothPreviewSurface?.release()
+                val oldSurface = smoothPreviewSurface
                 smoothPreviewSurface = null
                 smoothPreviewWidth = 0
                 smoothPreviewHeight = 0
+                val backend = seamlessBackend
+                if (backend != null) {
+                    backend.updatePreviewSurface(null, 0, 0, onComplete = {
+                        oldSurface?.release()
+                    })
+                } else {
+                    oldSurface?.release()
+                }
                 return true
             }
 
