@@ -970,18 +970,19 @@ fun CameraScreen() {
         ) {
             if (shouldUseSmoothBackend) {
                 AndroidView(
-                    factory = { view ->
-                        view.surfaceTextureListener = smoothPreviewListener
-                        if (view.isAvailable) {
-                            view.surfaceTexture?.let { texture ->
-                                smoothPreviewListener.onSurfaceTextureAvailable(
-                                    texture,
-                                    view.width,
-                                    view.height
-                                )
+                    factory = { _ ->
+                        smoothPreviewView.apply {
+                            surfaceTextureListener = smoothPreviewListener
+                            if (isAvailable) {
+                                surfaceTexture?.let { texture ->
+                                    smoothPreviewListener.onSurfaceTextureAvailable(
+                                        texture,
+                                        width,
+                                        height
+                                    )
+                                }
                             }
                         }
-                        view
                     },
                     modifier = Modifier.fillMaxSize()
                 )
