@@ -621,13 +621,16 @@ fun CameraScreen() {
     LaunchedEffect(
         shouldUseSmoothBackend,
         cameraXUnboundForSmooth,
+        smoothBackendReleasing,
         smoothPreviewSurface,
         smoothPreviewWidth,
         smoothPreviewHeight,
         selectedRearCameraId,
         defaultRearCameraId
     ) {
-        if (!shouldUseSmoothBackend || !cameraXUnboundForSmooth) return@LaunchedEffect
+        if (!shouldUseSmoothBackend || !cameraXUnboundForSmooth ||
+            smoothBackendReleasing
+        ) return@LaunchedEffect
 
         val surface = smoothPreviewSurface
         val targetId = selectedRearCameraId ?: defaultRearCameraId
