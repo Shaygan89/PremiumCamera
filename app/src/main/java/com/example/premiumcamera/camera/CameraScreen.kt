@@ -724,6 +724,7 @@ fun CameraScreen() {
 
     DisposableEffect(cameraProvider) {
         onDispose {
+            seamlessBackend?.release()
             cameraProvider?.unbindAll()
         }
     }
@@ -939,38 +940,57 @@ fun CameraScreen() {
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            AndroidView(
-                factory = { previewView },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            val activeCamera = latestCamera.value ?: return@detectTapGestures
-                            val point = previewView.meteringPointFactory.createPoint(
-                                offset.x,
-                                offset.y
-                            )
-                            val action = FocusMeteringAction.Builder(
-                                point,
-                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-                            activeCamera.cameraControl.startFocusAndMetering(action)
+            if (shouldUseSmoothBackend) {
+                AndroidView(
+                    factory = { view ->
+                        view.surfaceTextureListener = smoothPreviewListener
+                        if (view.isAvailable) {
+                            view.surfaceTexture?.let { texture ->
+                                smoothPreviewListener.onSurfaceTextureAvailable(
+                                    texture,
+                                    view.width,
+                                    view.height
+                                )
+                            }
                         }
-                    }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoomChange, _ ->
-                            val activeCamera = latestCamera.value ?: return@detectTransformGestures
-                            val state = latestZoomState.value ?: return@detectTransformGestures
-                            latestZoomJob.value?.cancel()
-                            val next = (latestZoomRatio.value * zoomChange).coerceIn(
-                                state.minZoomRatio,
-                                state.maxZoomRatio
-                            )
-                            currentZoomRatio = next
-                            activeCamera.cameraControl.setZoomRatio(next)
+                        view
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val activeCamera = latestCamera.value ?: return@detectTapGestures
+                                val point = previewView.meteringPointFactory.createPoint(
+                                    offset.x,
+                                    offset.y
+                                )
+                                val action = FocusMeteringAction.Builder(
+                                    point,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                                activeCamera.cameraControl.startFocusAndMetering(action)
+                            }
                         }
-                    }
-            )
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, _, zoomChange, _ ->
+                                val activeCamera = latestCamera.value ?: return@detectTransformGestures
+                                val state = latestZoomState.value ?: return@detectTransformGestures
+                                latestZoomJob.value?.cancel()
+                                val next = (latestZoomRatio.value * zoomChange).coerceIn(
+                                    state.minZoomRatio,
+                                    state.maxZoomRatio
+                                )
+                                currentZoomRatio = next
+                                activeCamera.cameraControl.setZoomRatio(next)
+                            }
+                        }
+                )
+            }
 
             Box(
                 modifier = Modifier
@@ -1008,7 +1028,7 @@ fun CameraScreen() {
                             letterSpacing = 1.6.sp
                         )
                         Text(
-                            if (recording != null) "RECORDING" else "LIVE VIEWFINDER",
+                            if (isAnyRecording) "RECORDING" else "LIVE VIEWFINDER",
                             color = if (isRecording) Color(0xFFFF625E) else Color.White.copy(alpha = 0.65f),
                             fontSize = 10.sp,
                             letterSpacing = 1.2.sp
@@ -1112,7 +1132,7 @@ fun CameraScreen() {
                 Text(
                     text = when {
                         zoomTransitioning -> "SMOOTH ZOOM RAMP  •  $activeLensLabel"
-                        recording != null -> "RECORDING  •  $activeLensLabel"
+                        isAnyRecording -> "RECORDING  •  $activeLensLabel"
                         else -> "$activeLensLabel  •  TAP TO FOCUS  •  PINCH TO ZOOM"
                     },
                     color = if (zoomTransitioning) Color(0xFFE7B86B) else
@@ -1135,12 +1155,16 @@ fun CameraScreen() {
                             ultraWideCameraId != null,
                         enabled = !isFrontCamera &&
                             ultraWideCameraId != null &&
-                            camera != null &&
+                            (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                             !isCapturing &&
-                            (recording == null || isRecording),
+                            (!isAnyRecording || isRecording),
                         onClick = {
                             if (ultraWideCameraId != null) {
-                                selectedRearCameraId = ultraWideCameraId
+                                if (shouldUseSmoothBackend) {
+                                    seamlessBackend?.switchCamera(ultraWideCameraId)
+                                } else {
+                                    selectedRearCameraId = ultraWideCameraId
+                                }
                             }
                         }
                     )
@@ -1151,12 +1175,14 @@ fun CameraScreen() {
                             kotlin.math.abs(currentZoomRatio - 1f) < 0.08f,
                         enabled = !isFrontCamera &&
                             defaultRearCameraId != null &&
-                            camera != null &&
+                            (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                             !isCapturing &&
-                            (recording == null || isRecording),
+                            (!isAnyRecording || isRecording),
                         onClick = {
                             if (defaultRearCameraId != null) {
-                                if (activeCameraId == defaultRearCameraId) {
+                                if (shouldUseSmoothBackend) {
+                                    seamlessBackend?.switchCamera(defaultRearCameraId)
+                                } else if (activeCameraId == defaultRearCameraId) {
                                     animateZoomTo(1f)
                                 } else {
                                     selectedRearCameraId = defaultRearCameraId
@@ -1169,7 +1195,8 @@ fun CameraScreen() {
                         selected = !isFrontCamera &&
                             activeCameraId == defaultRearCameraId &&
                             kotlin.math.abs(currentZoomRatio - 2f) < 0.08f,
-                        enabled = !isFrontCamera &&
+                        enabled = !shouldUseSmoothBackend &&
+                            !isFrontCamera &&
                             camera != null &&
                             activeCameraId == defaultRearCameraId &&
                             zoomState != null &&
@@ -1190,15 +1217,40 @@ fun CameraScreen() {
                     CameraPill(
                         label = "PHOTO",
                         selected = mode == CaptureMode.PHOTO,
-                        enabled = recording == null,
+                        enabled = !isAnyRecording,
                         onClick = { mode = CaptureMode.PHOTO }
                     )
                     CameraPill(
                         label = "VIDEO",
                         selected = mode == CaptureMode.VIDEO,
-                        enabled = recording == null && videoAvailable,
+                        enabled = !isAnyRecording && videoAvailable,
                         onClick = { mode = CaptureMode.VIDEO }
                     )
+                }
+
+                if (mode == CaptureMode.VIDEO) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CameraPill(
+                            label = "CLASSIC",
+                            selected = !useSmoothBackend,
+                            enabled = !isAnyRecording,
+                            onClick = { useSmoothBackend = false }
+                        )
+                        CameraPill(
+                            label = "SMOOTH",
+                            selected = useSmoothBackend,
+                            enabled = !isAnyRecording &&
+                                defaultRearCameraId != null &&
+                                ultraWideCameraId != null,
+                            onClick = { useSmoothBackend = true }
+                        )
+                    }
                 }
 
                 Row(
@@ -1221,8 +1273,8 @@ fun CameraScreen() {
                             .clip(CircleShape)
                             .border(5.dp, Color.White, CircleShape)
                             .clickable(
-                                enabled = recording != null || (
-                                    camera != null &&
+                                enabled = isAnyRecording || (
+                                    (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                                         !isCapturing &&
                                         (mode == CaptureMode.PHOTO || videoAvailable)
                                     )
@@ -1246,7 +1298,7 @@ fun CameraScreen() {
                     CameraPill(
                         label = if (isFrontCamera) "FRONT" else "REAR",
                         selected = false,
-                        enabled = recording == null,
+                        enabled = !isAnyRecording,
                         onClick = { isFrontCamera = !isFrontCamera }
                     )
                 }
