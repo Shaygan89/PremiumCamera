@@ -43,14 +43,20 @@ internal class GlFrameCompositor(
             attribute vec2 aPosition;
             attribute vec2 aTexCoord;
             uniform mat4 uTextureMatrix;
-            uniform float uRotate90;
+            uniform float uRotationQuarterTurns;
             uniform vec2 uCrop;
             varying vec2 vCameraUv;
             varying vec2 vSnapshotUv;
             void main() {
                 gl_Position = vec4(aPosition, 0.0, 1.0);
                 vec2 p = aTexCoord - vec2(0.5);
-                if (uRotate90 > 0.5) p = vec2(p.y, -p.x);
+                if (uRotationQuarterTurns > 0.5 && uRotationQuarterTurns < 1.5) {
+                    p = vec2(p.y, -p.x);
+                } else if (uRotationQuarterTurns >= 1.5 && uRotationQuarterTurns < 2.5) {
+                    p = -p;
+                } else if (uRotationQuarterTurns >= 2.5) {
+                    p = vec2(-p.y, p.x);
+                }
                 p *= uCrop;
                 vec2 uv = p + vec2(0.5);
                 vSnapshotUv = uv;
@@ -126,7 +132,7 @@ internal class GlFrameCompositor(
     private var inputHeight = outputHeight
     private var previewWidth = 0
     private var previewHeight = 0
-    private var previewRotated = true
+    private var previewRotationDegrees = 90
     private var frameAvailable = false
     private var recording = false
     private var snapshotValid = false
@@ -160,7 +166,7 @@ internal class GlFrameCompositor(
             try {
                 this.previewWidth = previewWidth
                 this.previewHeight = previewHeight
-                previewRotated = previewRotationDegrees % 180 != 0
+                this.previewRotationDegrees = normalizeRotation(previewRotationDegrees)
                 initializeEgl()
                 if (previewSurface != null && previewSurface.isValid &&
                     previewWidth > 0 && previewHeight > 0
@@ -203,11 +209,17 @@ internal class GlFrameCompositor(
             previewEglSurface = EGL14.EGL_NO_SURFACE
             previewWidth = width
             previewHeight = height
-            previewRotated = rotation % 180 != 0
+            previewRotationDegrees = normalizeRotation(rotation)
             if (surface != null && surface.isValid && width > 0 && height > 0) {
                 previewEglSurface = createWindowSurface(surface)
             }
             render()
+        }
+    }
+
+    fun setPreviewRotation(rotationDegrees: Int) {
+        handler.post {
+            previewRotationDegrees = normalizeRotation(rotationDegrees)
         }
     }
 
@@ -459,7 +471,7 @@ internal class GlFrameCompositor(
                 val ptsNs = frameNumber * 1_000_000_000L / frameRate
                 drawOutput(
                     encoderEglSurface, outputWidth, outputHeight,
-                    false, blend, snapshotValid, ptsNs
+                    0, blend, snapshotValid, ptsNs
                 )
                 frameNumber++
             }
@@ -468,7 +480,7 @@ internal class GlFrameCompositor(
             ) {
                 drawOutput(
                     previewEglSurface, previewWidth, previewHeight,
-                    previewRotated, blend, snapshotValid, null
+                    previewRotationDegrees, blend, snapshotValid, null
                 )
             }
         } catch (error: Throwable) {
@@ -481,7 +493,7 @@ internal class GlFrameCompositor(
         target: EGLSurface,
         width: Int,
         height: Int,
-        rotate90: Boolean,
+        rotationDegrees: Int,
         blend: Float,
         hasSnapshot: Boolean,
         ptsNs: Long?
@@ -491,7 +503,7 @@ internal class GlFrameCompositor(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        val sourceAspect = if (rotate90) {
+        val sourceAspect = if (rotationDegrees % 180 != 0) {
             inputHeight.toFloat() / max(1, inputWidth)
         } else {
             inputWidth.toFloat() / max(1, inputHeight)
@@ -499,7 +511,7 @@ internal class GlFrameCompositor(
         val targetAspect = width.toFloat() / height
         val cropX = if (sourceAspect > targetAspect) targetAspect / sourceAspect else 1f
         val cropY = if (sourceAspect < targetAspect) sourceAspect / targetAspect else 1f
-        drawQuad(rotate90, blend, if (hasSnapshot) 1f else 0f, cropX, cropY)
+        drawQuad(rotationDegrees, blend, if (hasSnapshot) 1f else 0f, cropX, cropY)
 
         if (ptsNs != null) {
             check(EGLExt.eglPresentationTimeANDROID(eglDisplay, target, ptsNs)) {
@@ -510,7 +522,7 @@ internal class GlFrameCompositor(
     }
 
     private fun drawQuad(
-        rotate90: Boolean,
+        rotationDegrees: Int,
         blend: Float,
         hasSnapshot: Float,
         cropX: Float,
@@ -525,7 +537,8 @@ internal class GlFrameCompositor(
         GLES20.glVertexAttribPointer(uvLocation, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
 
         GLES20.glUniformMatrix4fv(matrixLocation, 1, false, textureMatrix, 0)
-        GLES20.glUniform1f(rotationLocation, if (rotate90) 1f else 0f)
+        val quarterTurns = normalizeRotation(rotationDegrees) / 90f
+        GLES20.glUniform1f(rotationLocation, quarterTurns)
         GLES20.glUniform2f(cropLocation, cropX, cropY)
         GLES20.glUniform1f(blendLocation, blend)
         GLES20.glUniform1f(snapshotEnabledLocation, hasSnapshot)
@@ -542,6 +555,9 @@ internal class GlFrameCompositor(
         GLES20.glDisableVertexAttribArray(positionLocation)
         GLES20.glDisableVertexAttribArray(uvLocation)
     }
+
+    private fun normalizeRotation(degrees: Int): Int =
+        ((degrees % 360) + 360) % 360
 
     private fun makeCurrent(surface: EGLSurface) {
         check(surface != EGL14.EGL_NO_SURFACE &&
