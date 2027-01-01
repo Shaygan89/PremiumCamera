@@ -210,10 +210,15 @@ internal class GlFrameCompositor(
     }
 
     /** Attach one persistent MediaCodec input surface for the entire recording. */
-    fun attachEncoderSurface(surface: Surface, onComplete: (() -> Unit)? = null) {
+    fun attachEncoderSurface(
+        surface: Surface,
+        onComplete: ((Throwable?) -> Unit)? = null
+    ) {
         handler.post {
+            var failure: Throwable? = null
             try {
                 check(initialized && !closed) { "The compositor is not ready." }
+                makeCurrent(bootstrapSurface)
                 destroySurface(encoderEglSurface)
                 encoderEglSurface = createWindowSurface(surface)
                 frameNumber = 0L
@@ -221,23 +226,29 @@ internal class GlFrameCompositor(
                 recording = true
                 scheduleFrameLoop()
             } catch (error: Throwable) {
+                failure = error
                 onError(error)
-            } finally {
-                onComplete?.invoke()
             }
+            onComplete?.invoke(failure)
         }
     }
 
-    fun detachEncoderSurface(onComplete: (() -> Unit)? = null) {
+    fun detachEncoderSurface(onComplete: ((Throwable?) -> Unit)? = null) {
         handler.post {
-            recording = false
-            nextFrameDeadlineMs = 0L
-            handler.removeCallbacks(frameLoop)
-            loopScheduled = false
-            makeCurrent(bootstrapSurface)
-            destroySurface(encoderEglSurface)
-            encoderEglSurface = EGL14.EGL_NO_SURFACE
-            onComplete?.invoke()
+            var failure: Throwable? = null
+            try {
+                recording = false
+                nextFrameDeadlineMs = 0L
+                handler.removeCallbacks(frameLoop)
+                loopScheduled = false
+                makeCurrent(bootstrapSurface)
+                destroySurface(encoderEglSurface)
+                encoderEglSurface = EGL14.EGL_NO_SURFACE
+            } catch (error: Throwable) {
+                failure = error
+                onError(error)
+            }
+            onComplete?.invoke(failure)
         }
     }
 
