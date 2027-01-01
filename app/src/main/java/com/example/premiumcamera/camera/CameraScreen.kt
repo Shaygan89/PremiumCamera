@@ -108,6 +108,7 @@ private enum class CaptureMode {
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
+@Suppress("DEPRECATION")
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
@@ -306,7 +307,6 @@ fun CameraScreen() {
                 val builder = Preview.Builder()
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    @Suppress("DEPRECATION")
                     Camera2Interop.Extender(builder).setSessionCaptureCallback(
                         object : CameraCaptureSession.CaptureCallback() {
                             override fun onCaptureCompleted(
@@ -314,9 +314,11 @@ fun CameraScreen() {
                                 request: CaptureRequest,
                                 result: TotalCaptureResult
                             ) {
-                                val physicalId = result.get(
-                                    CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
-                                )
+                                val physicalId = runCatching {
+                                    result.get(
+                                        CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
+                                    )
+                                }.getOrNull()
                                 mainExecutor.execute {
                                     if (physicalId != activePhysicalCameraId) {
                                         if (
