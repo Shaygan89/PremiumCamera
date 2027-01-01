@@ -13,10 +13,12 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,8 +89,12 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -122,6 +128,53 @@ fun CameraScreen() {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    val smoothPreviewView = remember(context) { TextureView(context) }
+    var smoothPreviewSurface by remember { mutableStateOf<Surface?>(null) }
+    var smoothPreviewWidth by remember { mutableIntStateOf(0) }
+    var smoothPreviewHeight by remember { mutableIntStateOf(0) }
+    var seamlessBackend by remember { mutableStateOf<SeamlessCameraBackend?>(null) }
+    var smoothBackendReady by remember { mutableStateOf(false) }
+    var smoothRecording by remember { mutableStateOf(false) }
+    var useSmoothBackend by remember { mutableStateOf(false) }
+    var cameraXUnboundForSmooth by remember { mutableStateOf(false) }
+    var smoothBackendReleasing by remember { mutableStateOf(false) }
+    var smoothBackendStarting by remember { mutableStateOf(false) }
+    var smoothBackendGeneration by remember { mutableIntStateOf(0) }
+
+    val smoothPreviewListener = remember(context) {
+        object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                smoothPreviewSurface?.release()
+                smoothPreviewSurface = Surface(surfaceTexture)
+                smoothPreviewWidth = width
+                smoothPreviewHeight = height
+            }
+
+            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                smoothPreviewWidth = width
+                smoothPreviewHeight = height
+            }
+
+            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                val oldSurface = smoothPreviewSurface
+                smoothPreviewSurface = null
+                smoothPreviewWidth = 0
+                smoothPreviewHeight = 0
+                val backend = seamlessBackend
+                if (backend != null) {
+                    backend.updatePreviewSurface(null, 0, 0, onComplete = {
+                        oldSurface?.release()
+                    })
+                } else {
+                    oldSurface?.release()
+                }
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
         }
     }
 
@@ -160,6 +213,7 @@ fun CameraScreen() {
     var isCapturing by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf<Recording?>(null) }
+    val isAnyRecording = recording != null || smoothRecording
     var latestMediaUri by remember { mutableStateOf<Uri?>(null) }
     var latestMediaMime by remember { mutableStateOf("image/jpeg") }
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
@@ -208,6 +262,7 @@ fun CameraScreen() {
             }.getOrNull()
         }
     }
+
     val ultraWideCameraId = remember(systemCameraInventory, defaultRearCameraId) {
         val metadataCandidate = systemCameraInventory
             .filter { it.isBackFacing && it.id != defaultRearCameraId }
@@ -221,6 +276,12 @@ fun CameraScreen() {
             .firstOrNull { it.isBackFacing && it.id == "2" }
             ?.id
     }
+
+    // The transition renderer currently targets the two rear sensors. Front video
+    // automatically stays on the Classic CameraX path.
+    val shouldUseSmoothBackend =
+        mode == CaptureMode.VIDEO && useSmoothBackend && !isFrontCamera
+    val latestShouldUseSmoothBackend = rememberUpdatedState(shouldUseSmoothBackend)
 
     val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
         val values = ContentValues().apply {
@@ -292,11 +353,52 @@ fun CameraScreen() {
         }
     }
 
+    val startSmoothVideoRecording: (Boolean) -> Unit = { includeAudio ->
+        val backend = seamlessBackend
+        if (!smoothBackendReady || backend == null) {
+            Toast.makeText(
+                context,
+                "Smooth camera backend is not ready yet.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            backend.startRecording(
+                includeAudio = includeAudio,
+                onStarted = {
+                    mainExecutor.execute {
+                        smoothRecording = true
+                        isRecording = true
+                    }
+                },
+                onError = { error ->
+                    mainExecutor.execute {
+                        smoothRecording = false
+                        isRecording = false
+                        Toast.makeText(
+                            context,
+                            "Smooth recording failed: " +
+                                (error.localizedMessage ?: "unknown error"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            )
+        }
+    }
+
+    val startSelectedVideoRecording: (Boolean) -> Unit = { includeAudio ->
+        if (shouldUseSmoothBackend) {
+            startSmoothVideoRecording(includeAudio)
+        } else {
+            startVideoRecording(includeAudio)
+        }
+    }
+
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasAudioPermission = granted
-        startVideoRecording(granted)
+        startSelectedVideoRecording(granted)
     }
 
     val latestCamera = rememberUpdatedState(camera)
@@ -326,11 +428,46 @@ fun CameraScreen() {
         hasCameraPermission,
         isFrontCamera,
         selectedRearCameraId,
-        cameraSessionRefresh
+        cameraSessionRefresh,
+        shouldUseSmoothBackend,
+        smoothBackendReleasing,
+        smoothBackendStarting
     ) {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
 
+        if (shouldUseSmoothBackend) {
+            provider.unbindAll()
+            camera = null
+            activeCameraId = null
+            lensTopology = null
+            activePhysicalCameraId = null
+            cameraError = null
+            videoAvailable = true
+            flashEnabled = false
+            cameraXUnboundForSmooth = true
+            return@LaunchedEffect
+        }
+
+        if (smoothBackendReleasing || smoothBackendStarting) return@LaunchedEffect
+        val previousSmoothBackend = seamlessBackend
+        if (previousSmoothBackend != null) {
+            seamlessBackend = null
+            smoothBackendReady = false
+            smoothBackendReleasing = true
+            previousSmoothBackend.release {
+                mainExecutor.execute {
+                    smoothRecording = false
+                    isRecording = false
+                    smoothBackendReleasing = false
+                    cameraXUnboundForSmooth = false
+                    cameraSessionRefresh += 1
+                }
+            }
+            return@LaunchedEffect
+        }
+
+        cameraXUnboundForSmooth = false
         camera = null
         activeCameraId = null
         lensTopology = null
@@ -481,6 +618,126 @@ fun CameraScreen() {
         }
     }
 
+    LaunchedEffect(
+        shouldUseSmoothBackend,
+        cameraXUnboundForSmooth,
+        smoothBackendReleasing,
+        smoothPreviewSurface,
+        smoothPreviewWidth,
+        smoothPreviewHeight,
+        selectedRearCameraId,
+        defaultRearCameraId
+    ) {
+        if (!shouldUseSmoothBackend || !cameraXUnboundForSmooth ||
+            smoothBackendReleasing
+        ) return@LaunchedEffect
+
+        val surface = smoothPreviewSurface
+        val targetId = selectedRearCameraId ?: defaultRearCameraId
+
+        if (surface == null || !surface.isValid ||
+            smoothPreviewWidth <= 0 || smoothPreviewHeight <= 0
+        ) {
+            return@LaunchedEffect
+        }
+        if (targetId == null) {
+            cameraError = "The selected camera ID is not available to the smooth backend."
+            return@LaunchedEffect
+        }
+
+        val existingBackend = seamlessBackend
+        if (existingBackend != null) {
+            existingBackend.updatePreviewSurface(
+                surface,
+                smoothPreviewWidth,
+                smoothPreviewHeight,
+                90
+            )
+            if (activeCameraId != targetId) existingBackend.switchCamera(targetId)
+            return@LaunchedEffect
+        }
+
+        smoothBackendGeneration += 1
+        val generation = smoothBackendGeneration
+        smoothBackendStarting = true
+        smoothBackendReady = false
+        cameraError = "Starting smooth recording backend…"
+
+        val createdBackendReference = AtomicReference<SeamlessCameraBackend?>(null)
+        try {
+            val createdBackend = withContext(NonCancellable + Dispatchers.IO) {
+                SeamlessCameraBackend(
+                    context = context,
+                    previewSurface = surface,
+                    previewWidth = smoothPreviewWidth,
+                    previewHeight = smoothPreviewHeight,
+                    initialCameraId = targetId,
+                    onCameraReady = { info ->
+                        mainExecutor.execute {
+                            if (generation == smoothBackendGeneration) {
+                                if (activeCameraId != null && activeCameraId != info.cameraId) {
+                                    lensSwitchCount += 1
+                                }
+                                activeCameraId = info.cameraId
+                                currentZoomRatio = 1f
+                                smoothBackendReady = true
+                                cameraError = null
+                            }
+                        }
+                    },
+                    onFailure = { message, error ->
+                        mainExecutor.execute {
+                            if (generation == smoothBackendGeneration) {
+                                cameraError = message
+                                if (!smoothRecording) smoothBackendReady = false
+                            }
+                        }
+                    }
+                ).also { createdBackendReference.set(it) }
+            }
+
+            if (
+                generation == smoothBackendGeneration &&
+                latestShouldUseSmoothBackend.value &&
+                cameraXUnboundForSmooth
+            ) {
+                seamlessBackend = createdBackend
+                smoothBackendStarting = false
+            } else {
+                createdBackend.release {
+                    mainExecutor.execute {
+                        smoothBackendStarting = false
+                        cameraXUnboundForSmooth = false
+                        cameraSessionRefresh += 1
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            val orphanedBackend = createdBackendReference.get()
+            if (orphanedBackend != null) {
+                orphanedBackend.release {
+                    mainExecutor.execute {
+                        smoothBackendReady = false
+                        smoothBackendStarting = false
+                        if (!latestShouldUseSmoothBackend.value) {
+                            cameraXUnboundForSmooth = false
+                            cameraSessionRefresh += 1
+                        }
+                    }
+                }
+            } else {
+                smoothBackendReady = false
+                smoothBackendStarting = false
+                cameraError = "Smooth backend initialization failed: " +
+                    (error.localizedMessage ?: "unknown error")
+                if (!latestShouldUseSmoothBackend.value) {
+                    cameraXUnboundForSmooth = false
+                    cameraSessionRefresh += 1
+                }
+            }
+        }
+    }
+
     DisposableEffect(camera, lifecycleOwner) {
         val zoomLiveData = camera?.cameraInfo?.zoomState
         val observer = Observer<ZoomState> { state ->
@@ -495,6 +752,7 @@ fun CameraScreen() {
 
     DisposableEffect(cameraProvider) {
         onDispose {
+            seamlessBackend?.release()
             cameraProvider?.unbindAll()
         }
     }
@@ -611,14 +869,45 @@ fun CameraScreen() {
     fun onShutterPressed() {
         if (mode == CaptureMode.PHOTO) {
             takePhoto()
-        } else {
-            if (recording != null) {
-                recording?.stop()
+            return
+        }
+
+        if (shouldUseSmoothBackend) {
+            if (smoothRecording) {
+                seamlessBackend?.stopRecording { uri, error ->
+                    mainExecutor.execute {
+                        smoothRecording = false
+                        isRecording = false
+                        if (uri != null) {
+                            latestMediaUri = uri
+                            latestMediaMime = "video/mp4"
+                        }
+                        if (error != null) {
+                            Toast.makeText(
+                                context,
+                                "Smooth recording finalization failed: " +
+                                    (error.localizedMessage ?: "unknown error"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else if (uri != null) {
+                            Toast.makeText(context, "Video saved", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
             } else if (hasAudioPermission) {
-                startVideoRecording(true)
+                startSmoothVideoRecording(true)
             } else {
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
+            return
+        }
+
+        if (recording != null) {
+            recording?.stop()
+        } else if (hasAudioPermission) {
+            startVideoRecording(true)
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
@@ -679,38 +968,58 @@ fun CameraScreen() {
                 .fillMaxSize()
                 .background(Color.Black)
         ) {
-            AndroidView(
-                factory = { previewView },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        detectTapGestures { offset ->
-                            val activeCamera = latestCamera.value ?: return@detectTapGestures
-                            val point = previewView.meteringPointFactory.createPoint(
-                                offset.x,
-                                offset.y
-                            )
-                            val action = FocusMeteringAction.Builder(
-                                point,
-                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
-                            activeCamera.cameraControl.startFocusAndMetering(action)
+            if (shouldUseSmoothBackend) {
+                AndroidView(
+                    factory = { _ ->
+                        smoothPreviewView.apply {
+                            surfaceTextureListener = smoothPreviewListener
+                            if (isAvailable) {
+                                surfaceTexture?.let { texture ->
+                                    smoothPreviewListener.onSurfaceTextureAvailable(
+                                        texture,
+                                        width,
+                                        height
+                                    )
+                                }
+                            }
                         }
-                    }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoomChange, _ ->
-                            val activeCamera = latestCamera.value ?: return@detectTransformGestures
-                            val state = latestZoomState.value ?: return@detectTransformGestures
-                            latestZoomJob.value?.cancel()
-                            val next = (latestZoomRatio.value * zoomChange).coerceIn(
-                                state.minZoomRatio,
-                                state.maxZoomRatio
-                            )
-                            currentZoomRatio = next
-                            activeCamera.cameraControl.setZoomRatio(next)
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                AndroidView(
+                    factory = { previewView },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val activeCamera = latestCamera.value ?: return@detectTapGestures
+                                val point = previewView.meteringPointFactory.createPoint(
+                                    offset.x,
+                                    offset.y
+                                )
+                                val action = FocusMeteringAction.Builder(
+                                    point,
+                                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                                ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                                activeCamera.cameraControl.startFocusAndMetering(action)
+                            }
                         }
-                    }
-            )
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, _, zoomChange, _ ->
+                                val activeCamera = latestCamera.value ?: return@detectTransformGestures
+                                val state = latestZoomState.value ?: return@detectTransformGestures
+                                latestZoomJob.value?.cancel()
+                                val next = (latestZoomRatio.value * zoomChange).coerceIn(
+                                    state.minZoomRatio,
+                                    state.maxZoomRatio
+                                )
+                                currentZoomRatio = next
+                                activeCamera.cameraControl.setZoomRatio(next)
+                            }
+                        }
+                )
+            }
 
             Box(
                 modifier = Modifier
@@ -748,7 +1057,7 @@ fun CameraScreen() {
                             letterSpacing = 1.6.sp
                         )
                         Text(
-                            if (recording != null) "RECORDING" else "LIVE VIEWFINDER",
+                            if (isAnyRecording) "RECORDING" else "LIVE VIEWFINDER",
                             color = if (isRecording) Color(0xFFFF625E) else Color.White.copy(alpha = 0.65f),
                             fontSize = 10.sp,
                             letterSpacing = 1.2.sp
@@ -758,7 +1067,8 @@ fun CameraScreen() {
                         CameraPill(
                             label = "INFO",
                             selected = showCameraDiagnostics,
-                            enabled = camera != null,
+                            enabled = camera != null ||
+                                (shouldUseSmoothBackend && smoothBackendReady),
                             onClick = { showCameraDiagnostics = !showCameraDiagnostics }
                         )
                         CameraPill(
@@ -852,7 +1162,11 @@ fun CameraScreen() {
                 Text(
                     text = when {
                         zoomTransitioning -> "SMOOTH ZOOM RAMP  •  $activeLensLabel"
-                        recording != null -> "RECORDING  •  $activeLensLabel"
+                        isAnyRecording -> "RECORDING  •  $activeLensLabel"
+                        shouldUseSmoothBackend && smoothBackendReady ->
+                            "CAMERA2 + GPU HANDOFF  •  $activeLensLabel"
+                        shouldUseSmoothBackend ->
+                            "STARTING SMOOTH CAMERA BACKEND…"
                         else -> "$activeLensLabel  •  TAP TO FOCUS  •  PINCH TO ZOOM"
                     },
                     color = if (zoomTransitioning) Color(0xFFE7B86B) else
@@ -875,12 +1189,16 @@ fun CameraScreen() {
                             ultraWideCameraId != null,
                         enabled = !isFrontCamera &&
                             ultraWideCameraId != null &&
-                            camera != null &&
+                            (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                             !isCapturing &&
-                            (recording == null || isRecording),
+                            (!isAnyRecording || isRecording),
                         onClick = {
                             if (ultraWideCameraId != null) {
-                                selectedRearCameraId = ultraWideCameraId
+                                if (shouldUseSmoothBackend) {
+                                    seamlessBackend?.switchCamera(ultraWideCameraId)
+                                } else {
+                                    selectedRearCameraId = ultraWideCameraId
+                                }
                             }
                         }
                     )
@@ -891,12 +1209,14 @@ fun CameraScreen() {
                             kotlin.math.abs(currentZoomRatio - 1f) < 0.08f,
                         enabled = !isFrontCamera &&
                             defaultRearCameraId != null &&
-                            camera != null &&
+                            (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                             !isCapturing &&
-                            (recording == null || isRecording),
+                            (!isAnyRecording || isRecording),
                         onClick = {
                             if (defaultRearCameraId != null) {
-                                if (activeCameraId == defaultRearCameraId) {
+                                if (shouldUseSmoothBackend) {
+                                    seamlessBackend?.switchCamera(defaultRearCameraId)
+                                } else if (activeCameraId == defaultRearCameraId) {
                                     animateZoomTo(1f)
                                 } else {
                                     selectedRearCameraId = defaultRearCameraId
@@ -909,7 +1229,8 @@ fun CameraScreen() {
                         selected = !isFrontCamera &&
                             activeCameraId == defaultRearCameraId &&
                             kotlin.math.abs(currentZoomRatio - 2f) < 0.08f,
-                        enabled = !isFrontCamera &&
+                        enabled = !shouldUseSmoothBackend &&
+                            !isFrontCamera &&
                             camera != null &&
                             activeCameraId == defaultRearCameraId &&
                             zoomState != null &&
@@ -930,15 +1251,40 @@ fun CameraScreen() {
                     CameraPill(
                         label = "PHOTO",
                         selected = mode == CaptureMode.PHOTO,
-                        enabled = recording == null,
+                        enabled = !isAnyRecording,
                         onClick = { mode = CaptureMode.PHOTO }
                     )
                     CameraPill(
                         label = "VIDEO",
                         selected = mode == CaptureMode.VIDEO,
-                        enabled = recording == null && videoAvailable,
+                        enabled = !isAnyRecording && videoAvailable,
                         onClick = { mode = CaptureMode.VIDEO }
                     )
+                }
+
+                if (mode == CaptureMode.VIDEO) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CameraPill(
+                            label = "CLASSIC",
+                            selected = !useSmoothBackend || isFrontCamera,
+                            enabled = !isAnyRecording,
+                            onClick = { useSmoothBackend = false }
+                        )
+                        CameraPill(
+                            label = "SMOOTH",
+                            selected = useSmoothBackend && !isFrontCamera,
+                            enabled = !isAnyRecording &&
+                                defaultRearCameraId != null &&
+                                ultraWideCameraId != null,
+                            onClick = { useSmoothBackend = true }
+                        )
+                    }
                 }
 
                 Row(
@@ -961,8 +1307,8 @@ fun CameraScreen() {
                             .clip(CircleShape)
                             .border(5.dp, Color.White, CircleShape)
                             .clickable(
-                                enabled = recording != null || (
-                                    camera != null &&
+                                enabled = isAnyRecording || (
+                                    (camera != null || (shouldUseSmoothBackend && smoothBackendReady)) &&
                                         !isCapturing &&
                                         (mode == CaptureMode.PHOTO || videoAvailable)
                                     )
@@ -986,7 +1332,8 @@ fun CameraScreen() {
                     CameraPill(
                         label = if (isFrontCamera) "FRONT" else "REAR",
                         selected = false,
-                        enabled = recording == null,
+                        enabled = !isAnyRecording &&
+                            (!shouldUseSmoothBackend || smoothBackendReady),
                         onClick = { isFrontCamera = !isFrontCamera }
                     )
                 }
