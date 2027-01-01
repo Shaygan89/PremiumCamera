@@ -3,6 +3,7 @@ package com.example.premiumcamera.camera
 import android.content.Context
 import android.net.Uri
 import android.view.Surface
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -108,10 +109,14 @@ internal class SeamlessCameraBackend(
             }
 
             activeMediaSession = session
-            compositor.attachEncoderSurface(session.inputSurface) {
-                if (released.get()) {
-                    activeMediaSession = null
+            compositor.attachEncoderSurface(session.inputSurface) { attachError ->
+                if (attachError != null) {
+                    synchronized(operationLock) {
+                        if (activeMediaSession === session) activeMediaSession = null
+                    }
                     session.close()
+                    onError(attachError)
+                } else if (released.get()) {
                     onError(IllegalStateException("Backend was released while starting video."))
                 } else {
                     onStarted()
@@ -137,12 +142,16 @@ internal class SeamlessCameraBackend(
             stopInProgress = true
         }
 
-        compositor.detachEncoderSurface {
+        compositor.detachEncoderSurface { detachError ->
             thread(name = "PremiumCamera-Finalize", isDaemon = true) {
                 var uri: Uri? = null
-                var failure: Throwable? = null
+                var failure: Throwable? = detachError
                 try {
-                    uri = session.stopAndFinalize()
+                    if (detachError != null) {
+                        session.close()
+                    } else {
+                        uri = session.stopAndFinalize()
+                    }
                 } catch (error: Throwable) {
                     failure = error
                     runCatching { session.close() }
@@ -183,9 +192,12 @@ internal class SeamlessCameraBackend(
             return
         }
 
-        compositor.detachEncoderSurface {
+        compositor.detachEncoderSurface { detachError ->
             thread(name = "PremiumCamera-Release", isDaemon = true) {
                 try {
+                    if (detachError != null) {
+                        throw IOException("Could not detach the encoder surface.", detachError)
+                    }
                     session.stopAndFinalize()
                 } catch (error: Throwable) {
                     onFailure(
