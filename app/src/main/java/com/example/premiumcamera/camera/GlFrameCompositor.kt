@@ -201,19 +201,31 @@ internal class GlFrameCompositor(
         }
     }
 
-    fun updatePreviewSurface(surface: Surface?, width: Int, height: Int, rotation: Int) {
+    fun updatePreviewSurface(
+        surface: Surface?,
+        width: Int,
+        height: Int,
+        rotation: Int,
+        onComplete: (() -> Unit)? = null
+    ) {
         handler.post {
-            if (!initialized || closed) return@post
-            makeCurrent(bootstrapSurface)
-            destroySurface(previewEglSurface)
-            previewEglSurface = EGL14.EGL_NO_SURFACE
-            previewWidth = width
-            previewHeight = height
-            previewRotationDegrees = normalizeRotation(rotation)
-            if (surface != null && surface.isValid && width > 0 && height > 0) {
-                previewEglSurface = createWindowSurface(surface)
+            try {
+                if (!initialized || closed) return@post
+                makeCurrent(bootstrapSurface)
+                destroySurface(previewEglSurface)
+                previewEglSurface = EGL14.EGL_NO_SURFACE
+                previewWidth = width
+                previewHeight = height
+                previewRotationDegrees = normalizeRotation(rotation)
+                if (surface != null && surface.isValid && width > 0 && height > 0) {
+                    previewEglSurface = createWindowSurface(surface)
+                }
+                render()
+            } catch (error: Throwable) {
+                onError(error)
+            } finally {
+                onComplete?.invoke()
             }
-            render()
         }
     }
 
