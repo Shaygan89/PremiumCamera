@@ -47,14 +47,33 @@ License: MIT.
 
 This Camera2-based project contains a more advanced camera pipeline, RAW processing and programmed zoom ramps. It is valuable for understanding the potential of a manual Camera2 pipeline, but its NDK/GLES architecture and RAW_SENSOR assumptions are far beyond what is needed for the standard camera baseline.
 
-## PremiumCamera implementation decision
+## PremiumCamera implementation
 
-1. Start with CameraX for preview, still capture, video recording, focus metering, front/rear selection and zoom.
-2. Use the device's default rear camera selector first. On devices exposing a logical multi-camera, let the camera HAL manage its physical-lens handoff while zoom ratio changes.
-3. Keep zoom animation code separate from camera binding and capture. The first version uses a 450 ms interpolated zoom request for quick zoom buttons; pinch zoom remains direct.
-4. Before implementing a custom 0.5x-to-1x physical lens transition, inspect the Galaxy A56's actual Camera2 characteristics: logical camera IDs, physical camera IDs, focal lengths, minimum focus distances, zoom ranges and supported stream combinations.
-5. Only move the transition path to lower-level Camera2 if device testing shows that CameraX's logical-camera zoom cannot produce the needed behavior. A handoff between separate camera IDs can interrupt preview or recording and must be measured on the actual device.
+The current implementation now contains the first real 0.5x-to-1x transition path:
 
-## Current scope
+1. CameraX remains responsible for preview, still capture, video recording, focus metering, front/rear selection and zoom.
+2. Quick zoom buttons animate the actual CameraX zoom ratio over 560 ms using logarithmic interpolation. Pinch zoom remains direct for responsive interaction.
+3. The zoom animation updates the already-bound camera control, so the same camera session continues to feed preview, photo capture and video recording.
+4. The preview's Camera2 capture callback reads LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID when Android API 29+ and the selected device advertise that result key. The callback only reads metadata and never mutates CameraX's session.
+5. LensTopologyInspector records the selected CameraX camera ID, logical-multi-camera capability, physical camera IDs, focal lengths, approximate 35mm-equivalent focal lengths, and whether active-physical-ID reporting is advertised.
+6. The INFO panel shows the active lens where metadata is available and copies a full diagnostic report for device validation.
 
-The first implementation is intentionally a standard camera, not the finished custom lens-transition system. It is a foundation for testing on the Galaxy A56 before adding more invasive camera-session logic.
+### Why this is the first implementation
+
+Android's documented logical multi-camera behavior lets the camera device choose the active physical camera as zoom/focal length changes. The active physical ID result is updated at lens changes when the device advertises the key. The HAL may also perform internal fusion or processing that a third-party app cannot reproduce by simply opening two unrelated camera IDs.
+
+PremiumCamera therefore does not hardcode the A56 lens threshold, assume that every 0.5x ratio is an ultra-wide lens, or open a second physical sensor while CameraX owns the recording session. Those decisions require the A56's actual camera metadata and on-device testing.
+
+### Validation on the Galaxy A56
+
+1. Open the camera and tap INFO.
+2. Confirm whether the selected rear camera is a logical multi-camera and whether physical sensor IDs are listed.
+3. Tap 0.5x, then 1x, and observe whether the active physical ID changes.
+4. Repeat the zoom ramp during video recording and inspect the resulting file.
+5. Copy the diagnostics report and share it with visual observations.
+
+If the default rear CameraX camera does not expose a logical multi-camera that spans the main and ultra-wide sensors, the selector / Camera2 strategy must be adapted based on the diagnostic report. A direct physical-stream implementation is a separate fallback because support and stream combinations are device-specific.
+
+## Current testing status
+
+The zoom-curve unit tests are included, and the source is committed. The code has not yet been built or exercised on the Galaxy A56 in this session.
