@@ -319,13 +319,8 @@ fun CameraScreen() {
 
         val selector = when {
             isFrontCamera -> CameraSelector.DEFAULT_FRONT_CAMERA
-            selectedRearCameraId != null -> CameraSelector.Builder()
-                .addCameraFilter { cameraInfos ->
-                    cameraInfos.filter { info ->
-                        Camera2Interop.getCameraId(info) == selectedRearCameraId
-                    }
-                }
-                .build()
+            selectedRearCameraId != null ->
+                Camera2Interop.getCameraSelectorFromCameraId(selectedRearCameraId!!) 
             else -> CameraSelector.DEFAULT_BACK_CAMERA
         }
 
@@ -565,6 +560,10 @@ fun CameraScreen() {
         activePhysicalCameraId != null -> lensTopology
             ?.labelFor(activePhysicalCameraId!!)
             ?: "PHYSICAL $activePhysicalCameraId"
+        activeCameraId != null -> systemCameraInventory
+            .firstOrNull { it.id == activeCameraId }
+            ?.lensLabel
+            ?: "REAR CAMERA $activeCameraId"
         lensTopology?.isLogicalMultiCamera == true -> "LOGICAL CAMERA · AUTO LENS"
         lensTopology != null -> "SINGLE CAMERA · DIGITAL ZOOM"
         else -> "DETECTING CAMERA"
