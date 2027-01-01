@@ -352,7 +352,7 @@ internal class Camera2LensController(
         }
     }
 
-    fun close(afterClosed: (() -> Unit)? = null) {
+    fun close(afterClosed: (() -> Unit)?) {
         if (!closed.compareAndSet(false, true)) {
             afterClosed?.invoke()
             return
