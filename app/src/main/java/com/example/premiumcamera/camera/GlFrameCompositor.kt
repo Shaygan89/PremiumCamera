@@ -398,7 +398,7 @@ internal class GlFrameCompositor(
         positionLocation = GLES20.glGetAttribLocation(program, "aPosition")
         uvLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
         matrixLocation = GLES20.glGetUniformLocation(program, "uTextureMatrix")
-        rotationLocation = GLES20.glGetUniformLocation(program, "uRotate90")
+        rotationLocation = GLES20.glGetUniformLocation(program, "uRotationQuarterTurns")
         cropLocation = GLES20.glGetUniformLocation(program, "uCrop")
         cameraSamplerLocation = GLES20.glGetUniformLocation(program, "uCamera")
         snapshotSamplerLocation = GLES20.glGetUniformLocation(program, "uSnapshot")
@@ -442,7 +442,7 @@ internal class GlFrameCompositor(
         makeCurrent(bootstrapSurface)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, snapshotFramebufferId)
         GLES20.glViewport(0, 0, outputWidth, outputHeight)
-        drawQuad(false, 0f, 1f, 1f, 1f)
+        drawQuad(0, 0f, 1f, 1f, 1f)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         checkGl("Capture transition snapshot")
     }
