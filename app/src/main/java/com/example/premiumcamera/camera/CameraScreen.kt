@@ -817,14 +817,19 @@ fun CameraScreen() {
                     CameraPill(
                         label = "1.0x",
                         selected = !isFrontCamera &&
-                            activeCameraId == defaultRearCameraId,
+                            activeCameraId == defaultRearCameraId &&
+                            kotlin.math.abs(currentZoomRatio - 1f) < 0.08f,
                         enabled = !isFrontCamera &&
                             defaultRearCameraId != null &&
                             recording == null &&
                             !isCapturing,
                         onClick = {
                             if (defaultRearCameraId != null) {
-                                selectedRearCameraId = defaultRearCameraId
+                                if (activeCameraId == defaultRearCameraId) {
+                                    animateZoomTo(1f)
+                                } else {
+                                    selectedRearCameraId = defaultRearCameraId
+                                }
                             }
                         }
                     )
