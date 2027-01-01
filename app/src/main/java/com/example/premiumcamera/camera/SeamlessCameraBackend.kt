@@ -27,6 +27,8 @@ internal class SeamlessCameraBackend(
     private val released = AtomicBoolean(false)
     private val operationLock = Any()
     private val releaseCallbacks = ArrayList<() -> Unit>()
+    private var releaseCompleted = false
+    private val releaseStarted = AtomicBoolean(false)
 
     private val compositor = GlFrameCompositor(
         onError = { error ->
@@ -187,7 +189,16 @@ internal class SeamlessCameraBackend(
      */
     fun release(onCompleted: (() -> Unit)? = null) {
         if (onCompleted != null) {
-            synchronized(operationLock) { releaseCallbacks += onCompleted }
+            val completeAlready = synchronized(operationLock) {
+                if (releaseCompleted) true else {
+                    releaseCallbacks += onCompleted
+                    false
+                }
+            }
+            if (completeAlready) {
+                onCompleted()
+                return
+            }
         }
         if (!released.compareAndSet(false, true)) return
 
@@ -230,9 +241,11 @@ internal class SeamlessCameraBackend(
     }
 
     private fun releaseCameraAndGl() {
+        if (!releaseStarted.compareAndSet(false, true)) return
         cameraController.close {
             compositor.close()
             val callbacks = synchronized(operationLock) {
+                releaseCompleted = true
                 releaseCallbacks.toList().also { releaseCallbacks.clear() }
             }
             callbacks.forEach { callback -> runCatching { callback() } }
