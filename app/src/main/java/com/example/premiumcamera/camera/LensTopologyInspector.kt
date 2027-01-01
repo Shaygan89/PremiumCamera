@@ -39,6 +39,8 @@ internal data class LensTopology(
         lensSwitchCount: Int
     ): String = buildString {
         appendLine("PremiumCamera lens diagnostics")
+        appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
+        appendLine("Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         appendLine("Logical camera ID: $logicalCameraId")
         appendLine("Logical multi-camera: $isLogicalMultiCamera")
         appendLine("Active physical ID metadata: $activePhysicalIdResultSupported")
