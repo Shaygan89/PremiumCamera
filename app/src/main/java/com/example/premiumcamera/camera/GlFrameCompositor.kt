@@ -36,7 +36,6 @@ internal class GlFrameCompositor(
 
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
-        private const val FRAME_INTERVAL_MS = 1000L / 30L
         private const val TRANSITION_NS = 280_000_000L
 
         private const val VERTEX_SHADER = """
