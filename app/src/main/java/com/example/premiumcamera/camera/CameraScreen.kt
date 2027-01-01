@@ -90,6 +90,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -423,11 +424,45 @@ fun CameraScreen() {
         hasCameraPermission,
         isFrontCamera,
         selectedRearCameraId,
-        cameraSessionRefresh
+        cameraSessionRefresh,
+        shouldUseSmoothBackend,
+        smoothBackendReleasing
     ) {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
 
+        if (shouldUseSmoothBackend) {
+            provider.unbindAll()
+            camera = null
+            activeCameraId = null
+            lensTopology = null
+            activePhysicalCameraId = null
+            cameraError = null
+            videoAvailable = true
+            flashEnabled = false
+            cameraXUnboundForSmooth = true
+            return@LaunchedEffect
+        }
+
+        if (smoothBackendReleasing) return@LaunchedEffect
+        val previousSmoothBackend = seamlessBackend
+        if (previousSmoothBackend != null) {
+            seamlessBackend = null
+            smoothBackendReady = false
+            smoothBackendReleasing = true
+            previousSmoothBackend.release {
+                mainExecutor.execute {
+                    smoothRecording = false
+                    isRecording = false
+                    smoothBackendReleasing = false
+                    cameraXUnboundForSmooth = false
+                    cameraSessionRefresh += 1
+                }
+            }
+            return@LaunchedEffect
+        }
+
+        cameraXUnboundForSmooth = false
         camera = null
         activeCameraId = null
         lensTopology = null
@@ -574,6 +609,103 @@ fun CameraScreen() {
                     "The camera could not resume after switching. The recording was stopped."
             } else {
                 cameraError = error.localizedMessage ?: "The camera could not be started."
+            }
+        }
+    }
+
+    LaunchedEffect(
+        shouldUseSmoothBackend,
+        cameraXUnboundForSmooth,
+        smoothPreviewSurface,
+        smoothPreviewWidth,
+        smoothPreviewHeight,
+        isFrontCamera,
+        selectedRearCameraId,
+        defaultRearCameraId,
+        defaultFrontCameraId
+    ) {
+        if (!shouldUseSmoothBackend || !cameraXUnboundForSmooth) return@LaunchedEffect
+
+        val surface = smoothPreviewSurface
+        val targetId = if (isFrontCamera) {
+            defaultFrontCameraId
+        } else {
+            selectedRearCameraId ?: defaultRearCameraId
+        }
+
+        if (surface == null || !surface.isValid ||
+            smoothPreviewWidth <= 0 || smoothPreviewHeight <= 0
+        ) {
+            return@LaunchedEffect
+        }
+        if (targetId == null) {
+            cameraError = "The selected camera ID is not available to the smooth backend."
+            return@LaunchedEffect
+        }
+
+        val existingBackend = seamlessBackend
+        if (existingBackend != null) {
+            existingBackend.updatePreviewSurface(
+                surface,
+                smoothPreviewWidth,
+                smoothPreviewHeight,
+                90
+            )
+            if (activeCameraId != targetId) existingBackend.switchCamera(targetId)
+            return@LaunchedEffect
+        }
+
+        smoothBackendGeneration += 1
+        val generation = smoothBackendGeneration
+        smoothBackendReady = false
+        cameraError = "Starting smooth recording backend…"
+
+        try {
+            val createdBackend = withContext(NonCancellable + Dispatchers.IO) {
+                SeamlessCameraBackend(
+                    context = context,
+                    previewSurface = surface,
+                    previewWidth = smoothPreviewWidth,
+                    previewHeight = smoothPreviewHeight,
+                    initialCameraId = targetId,
+                    onCameraReady = { info ->
+                        mainExecutor.execute {
+                            if (generation == smoothBackendGeneration) {
+                                if (activeCameraId != null && activeCameraId != info.cameraId) {
+                                    lensSwitchCount += 1
+                                }
+                                activeCameraId = info.cameraId
+                                currentZoomRatio = 1f
+                                smoothBackendReady = true
+                                cameraError = null
+                            }
+                        }
+                    },
+                    onFailure = { message, error ->
+                        mainExecutor.execute {
+                            if (generation == smoothBackendGeneration) {
+                                cameraError = message
+                                if (!smoothRecording) smoothBackendReady = false
+                            }
+                        }
+                    }
+                )
+            }
+
+            if (
+                generation == smoothBackendGeneration &&
+                shouldUseSmoothBackend &&
+                cameraXUnboundForSmooth
+            ) {
+                seamlessBackend = createdBackend
+            } else {
+                createdBackend.release()
+            }
+        } catch (error: Throwable) {
+            if (generation == smoothBackendGeneration) {
+                smoothBackendReady = false
+                cameraError = "Smooth backend initialization failed: " +
+                    (error.localizedMessage ?: "unknown error")
             }
         }
     }
