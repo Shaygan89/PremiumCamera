@@ -1,0 +1,708 @@
+package com.example.premiumcamera.camera
+
+import android.Manifest
+import android.content.ContentValues
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
+import android.view.Surface
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Observer
+import androidx.camera.core.MeteringPoint
+import androidx.camera.core.FocusMeteringResult
+import androidx.camera.core.FocusMeteringAction
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+private enum class CaptureMode {
+    PHOTO,
+    VIDEO
+}
+
+@Composable
+fun CameraScreen() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
+    val previewView = remember(context) {
+        PreviewView(context).apply {
+            scaleType = PreviewView.ScaleType.FILL_CENTER
+            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasAudioPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+    }
+
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var videoAvailable by remember { mutableStateOf(false) }
+    var isFrontCamera by remember { mutableStateOf(false) }
+    var flashEnabled by remember { mutableStateOf(false) }
+    var mode by remember { mutableStateOf(CaptureMode.PHOTO) }
+    var zoomState by remember { mutableStateOf<ZoomState?>(null) }
+    var currentZoomRatio by remember { mutableFloatStateOf(1f) }
+    var isCapturing by remember { mutableStateOf(false) }
+    var isRecording by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf<Recording?>(null) }
+    var latestMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var latestMediaMime by remember { mutableStateOf("image/jpeg") }
+    var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
+
+    val imageCapture = remember {
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+    }
+    val recorder = remember {
+        Recorder.Builder()
+            .setQualitySelector(
+                QualitySelector.from(
+                    Quality.FHD,
+                    FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+                )
+            )
+            .build()
+    }
+    val videoCapture = remember { VideoCapture.withOutput(recorder) }
+    val coroutineScope = rememberCoroutineScope()
+
+    val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
+        val values = ContentValues().apply {
+            put(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                "PremiumCamera_" + System.currentTimeMillis() + ".mp4"
+            )
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_MOVIES + "/PremiumCamera"
+            )
+        }
+        val outputOptions = MediaStoreOutputOptions.Builder(
+            context.contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        ).setContentValues(values).build()
+
+        try {
+            var pendingRecording = videoCapture.output.prepareRecording(context, outputOptions)
+            if (includeAudio) {
+                pendingRecording = pendingRecording.withAudioEnabled()
+            }
+            recording = pendingRecording.start(mainExecutor) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        isRecording = true
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        isRecording = false
+                        recording = null
+                        val savedUri = event.outputResults.outputUri
+                        if (savedUri != Uri.EMPTY) {
+                            latestMediaUri = savedUri
+                            latestMediaMime = "video/mp4"
+                        }
+                        if (event.hasError()) {
+                            Toast.makeText(
+                                context,
+                                "Video recording failed (" + event.error + ")",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(context, "Video saved", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+        } catch (error: Exception) {
+            isRecording = false
+            recording = null
+            Toast.makeText(
+                context,
+                "Could not start video: " + (error.localizedMessage ?: "unknown error"),
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasAudioPermission = granted
+        startVideoRecording(granted)
+    }
+
+    val latestCamera = rememberUpdatedState(camera)
+    val latestZoomState = rememberUpdatedState(zoomState)
+    val latestZoomRatio = rememberUpdatedState(currentZoomRatio)
+    val latestZoomJob = rememberUpdatedState(zoomAnimationJob)
+
+    LaunchedEffect(hasCameraPermission) {
+        if (hasCameraPermission && cameraProvider == null) {
+            val future = ProcessCameraProvider.getInstance(context)
+            future.addListener(
+                {
+                    try {
+                        cameraProvider = future.get()
+                    } catch (error: Exception) {
+                        cameraError = "Camera initialization failed: " +
+                            (error.localizedMessage ?: "unknown error")
+                    }
+                },
+                mainExecutor
+            )
+        }
+    }
+
+    LaunchedEffect(cameraProvider, hasCameraPermission, isFrontCamera) {
+        val provider = cameraProvider ?: return@LaunchedEffect
+        if (!hasCameraPermission) return@LaunchedEffect
+
+        camera = null
+        cameraError = null
+        videoAvailable = false
+        flashEnabled = false
+
+        val selector = if (isFrontCamera) {
+            CameraSelector.DEFAULT_FRONT_CAMERA
+        } else {
+            CameraSelector.DEFAULT_BACK_CAMERA
+        }
+
+        try {
+            if (!provider.hasCamera(selector)) {
+                throw IllegalStateException(
+                    if (isFrontCamera) "No front camera is available"
+                    else "No rear camera is available"
+                )
+            }
+
+            provider.unbindAll()
+            val rotation = previewView.display?.rotation ?: Surface.ROTATION_0
+            imageCapture.targetRotation = rotation
+            videoCapture.targetRotation = rotation
+
+            fun makePreview(): Preview {
+                return Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
+            }
+
+            try {
+                camera = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    selector,
+                    makePreview(),
+                    imageCapture,
+                    videoCapture
+                )
+                videoAvailable = true
+            } catch (videoBindError: Exception) {
+                provider.unbindAll()
+                camera = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    selector,
+                    makePreview(),
+                    imageCapture
+                )
+                videoAvailable = false
+                cameraError = "Photo mode is ready; this camera configuration rejected video capture."
+            }
+        } catch (error: Exception) {
+            provider.unbindAll()
+            camera = null
+            cameraError = error.localizedMessage ?: "The camera could not be started."
+        }
+    }
+
+    DisposableEffect(camera, lifecycleOwner) {
+        val zoomLiveData = camera?.cameraInfo?.zoomState
+        val observer = Observer<ZoomState> { state ->
+            zoomState = state
+            currentZoomRatio = state.zoomRatio
+        }
+        zoomLiveData?.observe(lifecycleOwner, observer)
+        onDispose {
+            zoomLiveData?.removeObserver(observer)
+        }
+    }
+
+    DisposableEffect(cameraProvider) {
+        onDispose {
+            cameraProvider?.unbindAll()
+        }
+    }
+
+    LaunchedEffect(camera, flashEnabled, isFrontCamera) {
+        val activeCamera = camera
+        if (activeCamera != null) {
+            activeCamera.cameraControl.enableTorch(
+                flashEnabled && !isFrontCamera && activeCamera.cameraInfo.hasFlashUnit()
+            )
+        }
+    }
+
+    fun animateZoomTo(requestedRatio: Float) {
+        val activeCamera = camera ?: return
+        val state = zoomState ?: return
+        val target = requestedRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        zoomAnimationJob?.cancel()
+        zoomAnimationJob = coroutineScope.launch {
+            val start = currentZoomRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+            val animation = Animatable(start)
+            animation.animateTo(
+                targetValue = target,
+                animationSpec = tween(
+                    durationMillis = 450,
+                    easing = FastOutSlowInEasing
+                )
+            ) {
+                currentZoomRatio = value
+                activeCamera.cameraControl.setZoomRatio(value)
+            }
+        }
+    }
+
+    fun takePhoto() {
+        if (camera == null || isCapturing) return
+        isCapturing = true
+        val values = ContentValues().apply {
+            put(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                "PremiumCamera_" + System.currentTimeMillis() + ".jpg"
+            )
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_PICTURES + "/PremiumCamera"
+            )
+        }
+        val outputOptions = ImageCapture.OutputFileOptions.Builder(
+            context.contentResolver,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            values
+        ).build()
+
+        imageCapture.takePicture(
+            outputOptions,
+            mainExecutor,
+            object : ImageCapture.OnImageSavedCallback {
+                override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                    isCapturing = false
+                    output.savedUri?.let {
+                        latestMediaUri = it
+                        latestMediaMime = "image/jpeg"
+                    }
+                    Toast.makeText(context, "Photo saved", Toast.LENGTH_SHORT).show()
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    isCapturing = false
+                    Toast.makeText(
+                        context,
+                        "Photo capture failed: " +
+                            (exception.localizedMessage ?: "unknown error"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        )
+    }
+
+    fun openLatestMedia() {
+        val uri = latestMediaUri ?: return
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, latestMediaMime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            context.startActivity(intent)
+        } catch (error: Exception) {
+            Toast.makeText(context, "No app can open this media", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun onShutterPressed() {
+        if (mode == CaptureMode.PHOTO) {
+            takePhoto()
+        } else {
+            if (isRecording) {
+                recording?.stop()
+            } else if (hasAudioPermission) {
+                startVideoRecording(true)
+            } else {
+                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+
+    val minZoom = zoomState?.minZoomRatio ?: 1f
+    val maxZoom = zoomState?.maxZoomRatio ?: 1f
+
+    if (!hasCameraPermission) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF090A0D)),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                modifier = Modifier.padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Text(
+                    "Camera permission is required to use PremiumCamera.",
+                    color = Color.White,
+                    textAlign = TextAlign.Center,
+                    fontSize = 18.sp
+                )
+                Button(
+                    onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFE7B86B),
+                        contentColor = Color(0xFF17130D)
+                    )
+                ) {
+                    Text("Allow camera")
+                }
+            }
+        }
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        ) {
+            AndroidView(
+                factory = { previewView },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures { offset ->
+                            val activeCamera = latestCamera.value ?: return@detectTapGestures
+                            val point = previewView.meteringPointFactory.createPoint(
+                                offset.x,
+                                offset.y
+                            )
+                            val action = FocusMeteringAction.Builder(
+                                point,
+                                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                            activeCamera.cameraControl.startFocusAndMetering(action)
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, _, zoomChange, _ ->
+                            val activeCamera = latestCamera.value ?: return@detectTransformGestures
+                            val state = latestZoomState.value ?: return@detectTransformGestures
+                            latestZoomJob.value?.cancel()
+                            val next = (latestZoomRatio.value * zoomChange).coerceIn(
+                                state.minZoomRatio,
+                                state.maxZoomRatio
+                            )
+                            currentZoomRatio = next
+                            activeCamera.cameraControl.setZoomRatio(next)
+                        }
+                    }
+            )
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(0xAA000000),
+                                Color.Transparent,
+                                Color.Transparent,
+                                Color(0xDD000000)
+                            )
+                        )
+                    )
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "PREMIUM CAMERA",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.6.sp
+                        )
+                        Text(
+                            if (isRecording) "RECORDING" else "LIVE VIEWFINDER",
+                            color = if (isRecording) Color(0xFFFF625E) else Color.White.copy(alpha = 0.65f),
+                            fontSize = 10.sp,
+                            letterSpacing = 1.2.sp
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CameraPill(
+                            label = if (flashEnabled) "FLASH ON" else "FLASH",
+                            selected = flashEnabled,
+                            enabled = !isFrontCamera && camera?.cameraInfo?.hasFlashUnit() == true,
+                            onClick = { flashEnabled = !flashEnabled }
+                        )
+                        CameraPill(
+                            label = "FLIP",
+                            selected = false,
+                            enabled = !isRecording,
+                            onClick = { isFrontCamera = !isFrontCamera }
+                        )
+                    }
+                }
+
+                if (cameraError != null) {
+                    Text(
+                        text = cameraError.orEmpty(),
+                        color = Color(0xFFFFD7A8),
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .padding(top = 12.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0x99000000))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                Text(
+                    text = if (isRecording) "Recording video" else "Tap to focus  •  Pinch to zoom",
+                    color = Color.White.copy(alpha = 0.75f),
+                    fontSize = 11.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 14.dp)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    listOf(0.5f, 1f, 2f).forEach { target ->
+                        CameraPill(
+                            label = String.format(Locale.US, "%.1fx", target),
+                            selected = kotlin.math.abs(currentZoomRatio - target) < 0.08f,
+                            enabled = zoomState != null &&
+                                target >= minZoom && target <= maxZoom,
+                            onClick = { animateZoomTo(target) }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 22.dp, bottom = 18.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CameraPill(
+                        label = "PHOTO",
+                        selected = mode == CaptureMode.PHOTO,
+                        enabled = !isRecording,
+                        onClick = { mode = CaptureMode.PHOTO }
+                    )
+                    CameraPill(
+                        label = "VIDEO",
+                        selected = mode == CaptureMode.VIDEO,
+                        enabled = !isRecording && videoAvailable,
+                        onClick = { mode = CaptureMode.VIDEO }
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CameraPill(
+                        label = "LAST",
+                        selected = false,
+                        enabled = latestMediaUri != null,
+                        onClick = { openLatestMedia() }
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(78.dp)
+                            .clip(CircleShape)
+                            .border(5.dp, Color.White, CircleShape)
+                            .clickable(
+                                enabled = camera != null &&
+                                    !isCapturing &&
+                                    (mode == CaptureMode.PHOTO || videoAvailable)
+                            ) {
+                                onShutterPressed()
+                            }
+                            .padding(7.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                                .background(
+                                    if (mode == CaptureMode.VIDEO) Color(0xFFFF514D)
+                                    else Color.White
+                                )
+                        )
+                    }
+
+                    CameraPill(
+                        label = if (isFrontCamera) "FRONT" else "REAR",
+                        selected = false,
+                        enabled = !isRecording,
+                        onClick = { isFrontCamera = !isFrontCamera }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CameraPill(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 4.dp)
+            .clip(RoundedCornerShape(40.dp))
+            .background(
+                when {
+                    !enabled -> Color(0x553B3D42)
+                    selected -> Color(0xFFE7B86B)
+                    else -> Color(0x990C0D10)
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = when {
+                !enabled -> Color.White.copy(alpha = 0.35f)
+                selected -> Color(0xFF17130D)
+                else -> Color.White
+            },
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.4.sp
+        )
+    }
+}
