@@ -74,9 +74,12 @@ internal class GlFrameCompositor(
             varying vec2 vSnapshotUv;
             void main() {
                 vec4 liveImage = texture2D(uCamera, vCameraUv);
-                vec4 oldImage = texture2D(uSnapshot, vSnapshotUv);
-                gl_FragColor = mix(oldImage, liveImage,
-                    uBlend * uHasSnapshot + (1.0 - uHasSnapshot));
+                if (uHasSnapshot > 0.5) {
+                    vec4 oldImage = texture2D(uSnapshot, vSnapshotUv);
+                    gl_FragColor = mix(oldImage, liveImage, uBlend);
+                } else {
+                    gl_FragColor = liveImage;
+                }
             }
         """
 
@@ -453,7 +456,9 @@ internal class GlFrameCompositor(
         makeCurrent(bootstrapSurface)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, snapshotFramebufferId)
         GLES20.glViewport(0, 0, outputWidth, outputHeight)
-        drawQuad(0, 0f, 1f, 1f, 1f)
+        // Do not sample snapshotTexture while rendering into that same FBO.
+        // The shader's uHasSnapshot=0 branch samples only the live camera texture.
+        drawQuad(0, 1f, 0f, 1f, 1f)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         checkGl("Capture transition snapshot")
     }
