@@ -162,6 +162,8 @@ fun CameraScreen() {
     var latestMediaMime by remember { mutableStateOf("image/jpeg") }
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
     var lensTopology by remember { mutableStateOf<LensTopology?>(null) }
+    var activeCameraId by remember { mutableStateOf<String?>(null) }
+    var selectedRearCameraId by remember { mutableStateOf<String?>(null) }
     var activePhysicalCameraId by remember { mutableStateOf<String?>(null) }
     var lensSwitchCount by remember { mutableStateOf(0) }
     var zoomTransitioning by remember { mutableStateOf(false) }
@@ -184,6 +186,30 @@ fun CameraScreen() {
     }
     val videoCapture = remember { VideoCapture.withOutput(recorder) }
     val coroutineScope = rememberCoroutineScope()
+    val systemCameraInventory = remember(context, hasCameraPermission) {
+        if (hasCameraPermission) {
+            runCatching { LensTopologyInspector.inspectAll(context) }
+                .getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+    }
+    val defaultRearCameraId = remember(cameraProvider) {
+        cameraProvider?.let { provider ->
+            runCatching {
+                Camera2Interop.getCameraId(
+                    provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA)
+                )
+            }.getOrNull()
+        }
+    }
+    val ultraWideCameraId = remember(systemCameraInventory, defaultRearCameraId) {
+        systemCameraInventory
+            .filter { it.isBackFacing && it.id != defaultRearCameraId }
+            .filter { it.equivalent35mmMm != null }
+            .minByOrNull { it.equivalent35mmMm!! }
+            ?.id
+    }
 
     val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
         val values = ContentValues().apply {
@@ -272,11 +298,12 @@ fun CameraScreen() {
         }
     }
 
-    LaunchedEffect(cameraProvider, hasCameraPermission, isFrontCamera) {
+    LaunchedEffect(cameraProvider, hasCameraPermission, isFrontCamera, selectedRearCameraId) {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
 
         camera = null
+        activeCameraId = null
         lensTopology = null
         activePhysicalCameraId = null
         lensSwitchCount = 0
@@ -284,10 +311,16 @@ fun CameraScreen() {
         videoAvailable = false
         flashEnabled = false
 
-        val selector = if (isFrontCamera) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
+        val selector = when {
+            isFrontCamera -> CameraSelector.DEFAULT_FRONT_CAMERA
+            selectedRearCameraId != null -> CameraSelector.Builder()
+                .addCameraFilter { cameraInfos ->
+                    cameraInfos.filter { info ->
+                        Camera2Interop.getCameraId(info) == selectedRearCameraId
+                    }
+                }
+                .build()
+            else -> CameraSelector.DEFAULT_BACK_CAMERA
         }
 
         try {
@@ -349,6 +382,7 @@ fun CameraScreen() {
                     videoCapture
                 )
                 camera = boundCamera
+                activeCameraId = Camera2Interop.getCameraId(boundCamera.cameraInfo)
                 lensTopology = runCatching {
                     LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
                 }.getOrNull()
@@ -362,6 +396,7 @@ fun CameraScreen() {
                     imageCapture
                 )
                 camera = boundCamera
+                activeCameraId = Camera2Interop.getCameraId(boundCamera.cameraInfo)
                 lensTopology = runCatching {
                     LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
                 }.getOrNull()
@@ -371,6 +406,7 @@ fun CameraScreen() {
         } catch (error: Exception) {
             provider.unbindAll()
             camera = null
+            activeCameraId = null
             cameraError = error.localizedMessage ?: "The camera could not be started."
         }
     }
@@ -759,16 +795,47 @@ fun CameraScreen() {
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    listOf(0.5f, 1f, 2f).forEach { target ->
-                        CameraPill(
-                            label = String.format(Locale.US, "%.1fx", target),
-                            selected = kotlin.math.abs(currentZoomRatio - target) < 0.08f,
-                            enabled = zoomState != null &&
-                                target >= minZoom - 0.01f &&
-                                target <= maxZoom + 0.01f,
-                            onClick = { animateZoomTo(target) }
-                        )
-                    }
+                    CameraPill(
+                        label = "0.6x",
+                        selected = activeCameraId == ultraWideCameraId &&
+                            ultraWideCameraId != null,
+                        enabled = !isFrontCamera &&
+                            ultraWideCameraId != null &&
+                            recording == null &&
+                            !isCapturing,
+                        onClick = {
+                            if (ultraWideCameraId != null) {
+                                selectedRearCameraId = ultraWideCameraId
+                            }
+                        }
+                    )
+                    CameraPill(
+                        label = "1.0x",
+                        selected = !isFrontCamera &&
+                            activeCameraId == defaultRearCameraId,
+                        enabled = !isFrontCamera &&
+                            defaultRearCameraId != null &&
+                            recording == null &&
+                            !isCapturing,
+                        onClick = {
+                            if (defaultRearCameraId != null) {
+                                selectedRearCameraId = defaultRearCameraId
+                            }
+                        }
+                    )
+                    CameraPill(
+                        label = "2.0x",
+                        selected = !isFrontCamera &&
+                            activeCameraId == defaultRearCameraId &&
+                            kotlin.math.abs(currentZoomRatio - 2f) < 0.08f,
+                        enabled = !isFrontCamera &&
+                            activeCameraId == defaultRearCameraId &&
+                            zoomState != null &&
+                            2f >= minZoom &&
+                            2f <= maxZoom &&
+                            recording == null,
+                        onClick = { animateZoomTo(2f) }
+                    )
                 }
 
                 Row(
