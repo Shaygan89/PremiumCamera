@@ -94,6 +94,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -279,6 +280,7 @@ fun CameraScreen() {
     }
 
     val shouldUseSmoothBackend = mode == CaptureMode.VIDEO && useSmoothBackend
+    val latestShouldUseSmoothBackend = rememberUpdatedState(shouldUseSmoothBackend)
 
     val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
         val values = ContentValues().apply {
@@ -663,6 +665,7 @@ fun CameraScreen() {
         smoothBackendReady = false
         cameraError = "Starting smooth recording backend…"
 
+        val createdBackendReference = AtomicReference<SeamlessCameraBackend?>(null)
         try {
             val createdBackend = withContext(NonCancellable + Dispatchers.IO) {
                 SeamlessCameraBackend(
@@ -692,12 +695,12 @@ fun CameraScreen() {
                             }
                         }
                     }
-                )
+                ).also { createdBackendReference.set(it) }
             }
 
             if (
                 generation == smoothBackendGeneration &&
-                shouldUseSmoothBackend &&
+                latestShouldUseSmoothBackend.value &&
                 cameraXUnboundForSmooth
             ) {
                 seamlessBackend = createdBackend
@@ -712,12 +715,24 @@ fun CameraScreen() {
                 }
             }
         } catch (error: Throwable) {
-            if (generation == smoothBackendGeneration) {
+            val orphanedBackend = createdBackendReference.get()
+            if (orphanedBackend != null) {
+                orphanedBackend.release {
+                    mainExecutor.execute {
+                        smoothBackendReady = false
+                        smoothBackendStarting = false
+                        if (!latestShouldUseSmoothBackend.value) {
+                            cameraXUnboundForSmooth = false
+                            cameraSessionRefresh += 1
+                        }
+                    }
+                }
+            } else {
                 smoothBackendReady = false
                 smoothBackendStarting = false
                 cameraError = "Smooth backend initialization failed: " +
                     (error.localizedMessage ?: "unknown error")
-                if (!shouldUseSmoothBackend) {
+                if (!latestShouldUseSmoothBackend.value) {
                     cameraXUnboundForSmooth = false
                     cameraSessionRefresh += 1
                 }
@@ -1313,7 +1328,8 @@ fun CameraScreen() {
                     CameraPill(
                         label = if (isFrontCamera) "FRONT" else "REAR",
                         selected = false,
-                        enabled = !isAnyRecording,
+                        enabled = !isAnyRecording &&
+                            (!shouldUseSmoothBackend || smoothBackendReady),
                         onClick = { isFrontCamera = !isFrontCamera }
                     )
                 }
