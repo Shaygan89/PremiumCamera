@@ -1,8 +1,14 @@
 # Seamless Camera2 / OpenGL recording backend
 
-Status: experimental design and implementation branch
+Status: implemented experimental prototype; build/device verification still required
 Branch: `experimental/camera2-gl-recorder`
-Baseline fallback: existing CameraX `Recorder.asPersistentRecording()` path on `master`
+Baseline fallback: existing CameraX `Recorder.asPersistentRecording()` path is retained as the Classic mode and remains unchanged on `master`
+
+## Current UI integration
+
+In VIDEO mode, the camera screen offers **CLASSIC** and **SMOOTH**. CLASSIC is the default and uses the existing CameraX pipeline. SMOOTH unbinds CameraX before creating the independent Camera2/GL/MediaCodec pipeline. Returning to CLASSIC waits for Camera2 and EGL shutdown before rebinding CameraX.
+
+SMOOTH is currently limited to the rear main/ultra-wide path. Selecting the front camera routes back through CLASSIC. The 2x preset, tap-to-focus, pinch zoom, and torch controls are not yet implemented in SMOOTH; the 0.6x and 1x buttons perform physical camera-ID switches.
 
 ## Goal
 
@@ -52,7 +58,7 @@ Audio is captured continuously with AudioRecord and encoded to AAC. Video frame 
 - The CameraX fallback path remains available and is not routed through the experimental MediaCodec pipeline.
 - Camera2 devices are opened sequentially on this phone unless a later diagnostic explicitly reports a valid concurrent combination.
 - All camera and EGL operations run off the main/UI thread. UI state is updated through callbacks on the main executor.
-- Stop order is deliberate: stop audio capture, signal audio EOS, signal video input EOS, drain both encoders, stop/release the muxer, finalize the MediaStore row, then release EGL and camera resources.
+- Stop order is deliberate: stop audio capture to unblock the audio worker, signal video input EOS, let the audio worker queue AAC EOS, drain both encoders, stop/release the muxer, finalize the MediaStore row, then release EGL and camera resources.
 
 ## Transition behavior
 
@@ -69,7 +75,7 @@ The renderer must account for:
 ## Audio/video muxing
 
 - Use AAC-LC at 48 kHz (mono initially, unless the device's input configuration reliably supports stereo).
-- Use a single origin for timestamps. Audio PTS is based on captured PCM frame count; video PTS is generated from the fixed output-frame clock.
+- Audio timestamps are offset from the monotonic recording start using the first captured PCM buffer's estimated capture time, then advanced by submitted PCM sample count. Video PTS is generated from the fixed output-frame clock.
 - Buffer samples until every expected track format has been added and the muxer starts.
 - Preserve per-track timestamp order. Do not write codec-config buffers as media samples.
 - Finalize the MediaStore item only after the muxer has been stopped successfully; delete incomplete pending items on failure.
@@ -88,6 +94,8 @@ Samsung's public ecosystem description says the Camera SDK exposes capabilities 
 6. Inspect frame timestamps around switches and check that the output has no large PTS gaps. Repeated image content during the physical handoff is expected; dropped output timestamps are not.
 7. Test denied audio permission, camera-open failures, app backgrounding, rotation, storage errors, stop during a switch, and fallback activation.
 8. Test on the Galaxy A56 itself. Emulator or static source inspection is not sufficient to validate camera-HAL behavior.
+9. Build with the repository wrapper before installing: `.\gradlew :app:assembleDebug`.
+10. Compare Classic and Smooth on the same scene, including recording start/stop, rapid 1x/0.6x changes, orientation, audio sync, lifecycle changes, and file playback.
 
 ## Important limitation
 
