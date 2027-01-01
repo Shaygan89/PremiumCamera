@@ -335,13 +335,19 @@ fun CameraScreen() {
         }
     }
 
-    LaunchedEffect(camera, flashEnabled, isFrontCamera) {
+    LaunchedEffect(camera, flashEnabled, isFrontCamera, mode) {
         val activeCamera = camera
-        if (activeCamera != null) {
-            activeCamera.cameraControl.enableTorch(
-                flashEnabled && !isFrontCamera && activeCamera.cameraInfo.hasFlashUnit()
-            )
+        val flashAvailable = activeCamera?.cameraInfo?.hasFlashUnit() == true && !isFrontCamera
+        imageCapture.flashMode = if (
+            flashEnabled && mode == CaptureMode.PHOTO && flashAvailable
+        ) {
+            ImageCapture.FLASH_MODE_ON
+        } else {
+            ImageCapture.FLASH_MODE_OFF
         }
+        activeCamera?.cameraControl?.enableTorch(
+            flashEnabled && mode == CaptureMode.VIDEO && flashAvailable
+        )
     }
 
     fun animateZoomTo(requestedRatio: Float) {
