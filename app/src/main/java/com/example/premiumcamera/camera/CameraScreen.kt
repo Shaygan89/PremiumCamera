@@ -840,14 +840,45 @@ fun CameraScreen() {
     fun onShutterPressed() {
         if (mode == CaptureMode.PHOTO) {
             takePhoto()
-        } else {
-            if (recording != null) {
-                recording?.stop()
+            return
+        }
+
+        if (shouldUseSmoothBackend) {
+            if (smoothRecording) {
+                seamlessBackend?.stopRecording { uri, error ->
+                    mainExecutor.execute {
+                        smoothRecording = false
+                        isRecording = false
+                        if (uri != null) {
+                            latestMediaUri = uri
+                            latestMediaMime = "video/mp4"
+                        }
+                        if (error != null) {
+                            Toast.makeText(
+                                context,
+                                "Smooth recording finalization failed: " +
+                                    (error.localizedMessage ?: "unknown error"),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else if (uri != null) {
+                            Toast.makeText(context, "Video saved", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
             } else if (hasAudioPermission) {
-                startVideoRecording(true)
+                startSmoothVideoRecording(true)
             } else {
                 audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
             }
+            return
+        }
+
+        if (recording != null) {
+            recording?.stop()
+        } else if (hasAudioPermission) {
+            startVideoRecording(true)
+        } else {
+            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
