@@ -247,7 +247,7 @@ internal class EncodedMediaSession(
             releaseCodecs()
             resolver.update(
                 outputUri,
-                ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
                 null,
                 null
             )
@@ -543,7 +543,7 @@ private fun createPendingVideo(resolver: ContentResolver): Uri {
             MediaStore.MediaColumns.RELATIVE_PATH,
             Environment.DIRECTORY_MOVIES + "/PremiumCamera"
         )
-        put(MediaStore.Video.Media.IS_PENDING, 1)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
     }
     return resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
         ?: throw IOException("Could not create the output video file.")
