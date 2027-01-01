@@ -172,6 +172,36 @@ fun CameraScreen() {
     var showCameraDiagnostics by remember { mutableStateOf(false) }
     var requiresFullSessionRebind by remember { mutableStateOf(false) }
     var cameraSessionRefresh by remember { mutableIntStateOf(0) }
+    var previewCallbackGeneration by remember { mutableIntStateOf(0) }
+    var recordingSwitchTargetGeneration by remember { mutableIntStateOf(-1) }
+    var recordingSwitchAwaitingFirstFrame by remember { mutableStateOf(false) }
+    var recordingSwitchPaused by remember { mutableStateOf(false) }
+    var recordingSwitchFirstFrameReceived by remember { mutableStateOf(false) }
+    val latestRecording = rememberUpdatedState(recording)
+
+    fun resumeRecordingAfterLensSwitchIfReady() {
+        if (
+            recordingSwitchAwaitingFirstFrame &&
+            recordingSwitchPaused &&
+            recordingSwitchFirstFrameReceived
+        ) {
+            recordingSwitchAwaitingFirstFrame = false
+            recordingSwitchPaused = false
+            recordingSwitchFirstFrameReceived = false
+            recordingSwitchTargetGeneration = -1
+            try {
+                latestRecording.value?.resume()
+            } catch (error: Exception) {
+                Toast.makeText(
+                    context,
+                    "Could not resume recording after lens switch: " +
+                        (error.localizedMessage ?: "unknown error"),
+                    Toast.LENGTH_LONG
+                ).show()
+                latestRecording.value?.stop()
+            }
+        }
+    }
 
     val imageCapture = remember {
         ImageCapture.Builder()
@@ -250,9 +280,25 @@ fun CameraScreen() {
                     is VideoRecordEvent.Start -> {
                         isRecording = true
                     }
+                    is VideoRecordEvent.Pause -> {
+                        isRecording = false
+                        if (recordingSwitchAwaitingFirstFrame) {
+                            recordingSwitchPaused = true
+                            resumeRecordingAfterLensSwitchIfReady()
+                        }
+                    }
+                    is VideoRecordEvent.Resume -> {
+                        isRecording = true
+                        recordingSwitchPaused = false
+                        recordingSwitchFirstFrameReceived = false
+                    }
                     is VideoRecordEvent.Finalize -> {
                         isRecording = false
                         recording = null
+                        recordingSwitchAwaitingFirstFrame = false
+                        recordingSwitchPaused = false
+                        recordingSwitchFirstFrameReceived = false
+                        recordingSwitchTargetGeneration = -1
                         if (requiresFullSessionRebind) {
                             requiresFullSessionRebind = false
                             cameraSessionRefresh += 1
@@ -324,6 +370,27 @@ fun CameraScreen() {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
 
+        // Pause the timeline before unbinding so playback skips the camera handoff
+        // instead of holding the last frame while the replacement camera starts.
+        val recordingToPause = recording?.takeIf { isRecording }
+        val pauseForLensSwitch = recordingToPause != null
+        if (pauseForLensSwitch) {
+            recordingSwitchAwaitingFirstFrame = true
+            recordingSwitchPaused = false
+            recordingSwitchFirstFrameReceived = false
+            recordingSwitchTargetGeneration = -1
+            runCatching { recordingToPause?.pause() }
+                .onFailure { error ->
+                    recordingSwitchAwaitingFirstFrame = false
+                    Toast.makeText(
+                        context,
+                        "Could not pause recording for lens switch: " +
+                            (error.localizedMessage ?: "unknown error"),
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+        }
+
         camera = null
         activeCameraId = null
         lensTopology = null
@@ -354,6 +421,8 @@ fun CameraScreen() {
             videoCapture.targetRotation = rotation
 
             fun makePreview(): Preview {
+                val callbackGeneration = previewCallbackGeneration + 1
+                previewCallbackGeneration = callbackGeneration
                 val builder = Preview.Builder()
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -370,7 +439,18 @@ fun CameraScreen() {
                                     )
                                 }.getOrNull()
                                 mainExecutor.execute {
-                                    if (physicalId != activePhysicalCameraId) {
+                                    if (
+                                        callbackGeneration == previewCallbackGeneration &&
+                                        recordingSwitchAwaitingFirstFrame &&
+                                        callbackGeneration == recordingSwitchTargetGeneration
+                                    ) {
+                                        recordingSwitchFirstFrameReceived = true
+                                        resumeRecordingAfterLensSwitchIfReady()
+                                    }
+                                    if (
+                                        callbackGeneration == previewCallbackGeneration &&
+                                        physicalId != activePhysicalCameraId
+                                    ) {
                                         if (
                                             physicalId != null &&
                                             activePhysicalCameraId != null
@@ -390,11 +470,19 @@ fun CameraScreen() {
                 }
             }
 
+            fun makePreviewForBinding(): Preview {
+                val preview = makePreview()
+                if (pauseForLensSwitch && recordingSwitchAwaitingFirstFrame) {
+                    recordingSwitchTargetGeneration = previewCallbackGeneration
+                }
+                return preview
+            }
+
             try {
                 val boundCamera = provider.bindToLifecycle(
                     lifecycleOwner,
                     selector,
-                    makePreview(),
+                    makePreviewForBinding(),
                     imageCapture,
                     videoCapture
                 )
@@ -404,6 +492,11 @@ fun CameraScreen() {
                     LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
                 }.getOrNull()
                 videoAvailable = true
+                if (pauseForLensSwitch && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    recordingSwitchFirstFrameReceived = true
+                    recordingSwitchPaused = true
+                    resumeRecordingAfterLensSwitchIfReady()
+                }
             } catch (videoBindError: Exception) {
                 provider.unbindAll()
 
@@ -415,7 +508,7 @@ fun CameraScreen() {
                         val boundCamera = provider.bindToLifecycle(
                             lifecycleOwner,
                             selector,
-                            makePreview(),
+                            makePreviewForBinding(),
                             videoCapture
                         )
                         camera = boundCamera
@@ -440,7 +533,7 @@ fun CameraScreen() {
                     val boundCamera = provider.bindToLifecycle(
                         lifecycleOwner,
                         selector,
-                        makePreview(),
+                        makePreviewForBinding(),
                         imageCapture
                     )
                     camera = boundCamera
@@ -458,6 +551,10 @@ fun CameraScreen() {
             camera = null
             activeCameraId = null
             if (recording != null) {
+                recordingSwitchAwaitingFirstFrame = false
+                recordingSwitchPaused = false
+                recordingSwitchFirstFrameReceived = false
+                recordingSwitchTargetGeneration = -1
                 recording?.stop()
                 cameraError =
                     "The camera could not resume after switching. The recording was stopped."
@@ -862,7 +959,9 @@ fun CameraScreen() {
                         enabled = !isFrontCamera &&
                             ultraWideCameraId != null &&
                             camera != null &&
-                            !isCapturing,
+                            !isCapturing &&
+                            !recordingSwitchAwaitingFirstFrame &&
+                            (recording == null || isRecording),
                         onClick = {
                             if (ultraWideCameraId != null) {
                                 selectedRearCameraId = ultraWideCameraId
@@ -877,7 +976,9 @@ fun CameraScreen() {
                         enabled = !isFrontCamera &&
                             defaultRearCameraId != null &&
                             camera != null &&
-                            !isCapturing,
+                            !isCapturing &&
+                            !recordingSwitchAwaitingFirstFrame &&
+                            (recording == null || isRecording),
                         onClick = {
                             if (defaultRearCameraId != null) {
                                 if (activeCameraId == defaultRearCameraId) {
