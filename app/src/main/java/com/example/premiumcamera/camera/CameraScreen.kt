@@ -1063,7 +1063,8 @@ fun CameraScreen() {
                         CameraPill(
                             label = "INFO",
                             selected = showCameraDiagnostics,
-                            enabled = camera != null,
+                            enabled = camera != null ||
+                                (shouldUseSmoothBackend && smoothBackendReady),
                             onClick = { showCameraDiagnostics = !showCameraDiagnostics }
                         )
                         CameraPill(
@@ -1158,6 +1159,10 @@ fun CameraScreen() {
                     text = when {
                         zoomTransitioning -> "SMOOTH ZOOM RAMP  •  $activeLensLabel"
                         isAnyRecording -> "RECORDING  •  $activeLensLabel"
+                        shouldUseSmoothBackend && smoothBackendReady ->
+                            "CAMERA2 + GPU HANDOFF  •  $activeLensLabel"
+                        shouldUseSmoothBackend ->
+                            "STARTING SMOOTH CAMERA BACKEND…"
                         else -> "$activeLensLabel  •  TAP TO FOCUS  •  PINCH TO ZOOM"
                     },
                     color = if (zoomTransitioning) Color(0xFFE7B86B) else
