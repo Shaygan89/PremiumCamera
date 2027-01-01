@@ -30,6 +30,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.ExperimentalPersistentRecording
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
@@ -62,6 +63,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -107,7 +109,7 @@ private enum class CaptureMode {
     VIDEO
 }
 
-@OptIn(ExperimentalCamera2Interop::class)
+@OptIn(ExperimentalCamera2Interop::class, ExperimentalPersistentRecording::class)
 @Suppress("DEPRECATION")
 @Composable
 fun CameraScreen() {
@@ -168,6 +170,8 @@ fun CameraScreen() {
     var lensSwitchCount by remember { mutableStateOf(0) }
     var zoomTransitioning by remember { mutableStateOf(false) }
     var showCameraDiagnostics by remember { mutableStateOf(false) }
+    var requiresFullSessionRebind by remember { mutableStateOf(false) }
+    var cameraSessionRefresh by remember { mutableIntStateOf(0) }
 
     val imageCapture = remember {
         ImageCapture.Builder()
@@ -239,7 +243,9 @@ fun CameraScreen() {
             if (includeAudio) {
                 pendingRecording = pendingRecording.withAudioEnabled()
             }
-            recording = pendingRecording.start(mainExecutor) { event ->
+            recording = pendingRecording
+                .asPersistentRecording()
+                .start(mainExecutor) { event ->
                 when (event) {
                     is VideoRecordEvent.Start -> {
                         isRecording = true
@@ -247,6 +253,10 @@ fun CameraScreen() {
                     is VideoRecordEvent.Finalize -> {
                         isRecording = false
                         recording = null
+                        if (requiresFullSessionRebind) {
+                            requiresFullSessionRebind = false
+                            cameraSessionRefresh += 1
+                        }
                         val savedUri = event.outputResults.outputUri
                         if (savedUri != Uri.EMPTY) {
                             latestMediaUri = savedUri
@@ -304,7 +314,13 @@ fun CameraScreen() {
         }
     }
 
-    LaunchedEffect(cameraProvider, hasCameraPermission, isFrontCamera, selectedRearCameraId) {
+    LaunchedEffect(
+        cameraProvider,
+        hasCameraPermission,
+        isFrontCamera,
+        selectedRearCameraId,
+        cameraSessionRefresh
+    ) {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
 
@@ -390,25 +406,64 @@ fun CameraScreen() {
                 videoAvailable = true
             } catch (videoBindError: Exception) {
                 provider.unbindAll()
-                val boundCamera = provider.bindToLifecycle(
-                    lifecycleOwner,
-                    selector,
-                    makePreview(),
-                    imageCapture
-                )
-                camera = boundCamera
-                activeCameraId = Camera2Interop.getCameraId(boundCamera.cameraInfo)
-                lensTopology = runCatching {
-                    LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
-                }.getOrNull()
-                videoAvailable = false
-                cameraError = "Photo mode is ready; this camera configuration rejected video capture."
+
+                if (recording != null) {
+                    // Some devices reject Preview + ImageCapture + VideoCapture together
+                    // after a lens change. Keep the persistent recording alive by retrying
+                    // with the video stream only; still capture is restored after Finalize.
+                    try {
+                        val boundCamera = provider.bindToLifecycle(
+                            lifecycleOwner,
+                            selector,
+                            makePreview(),
+                            videoCapture
+                        )
+                        camera = boundCamera
+                        activeCameraId = Camera2Interop.getCameraId(boundCamera.cameraInfo)
+                        lensTopology = runCatching {
+                            LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
+                        }.getOrNull()
+                        videoAvailable = true
+                        requiresFullSessionRebind = true
+                        cameraError =
+                            "Video-only session active; photo capture returns after recording."
+                    } catch (videoOnlyBindError: Exception) {
+                        throw IllegalStateException(
+                            "The selected lens could not resume video: " +
+                                (videoOnlyBindError.localizedMessage
+                                    ?: videoBindError.localizedMessage
+                                    ?: "unknown camera error"),
+                            videoOnlyBindError
+                        )
+                    }
+                } else {
+                    val boundCamera = provider.bindToLifecycle(
+                        lifecycleOwner,
+                        selector,
+                        makePreview(),
+                        imageCapture
+                    )
+                    camera = boundCamera
+                    activeCameraId = Camera2Interop.getCameraId(boundCamera.cameraInfo)
+                    lensTopology = runCatching {
+                        LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
+                    }.getOrNull()
+                    videoAvailable = false
+                    cameraError =
+                        "Photo mode is ready; this camera configuration rejected video capture."
+                }
             }
         } catch (error: Exception) {
             provider.unbindAll()
             camera = null
             activeCameraId = null
-            cameraError = error.localizedMessage ?: "The camera could not be started."
+            if (recording != null) {
+                recording?.stop()
+                cameraError =
+                    "The camera could not resume after switching. The recording was stopped."
+            } else {
+                cameraError = error.localizedMessage ?: "The camera could not be started."
+            }
         }
     }
 
@@ -806,7 +861,7 @@ fun CameraScreen() {
                             ultraWideCameraId != null,
                         enabled = !isFrontCamera &&
                             ultraWideCameraId != null &&
-                            recording == null &&
+                            camera != null &&
                             !isCapturing,
                         onClick = {
                             if (ultraWideCameraId != null) {
@@ -821,7 +876,7 @@ fun CameraScreen() {
                             kotlin.math.abs(currentZoomRatio - 1f) < 0.08f,
                         enabled = !isFrontCamera &&
                             defaultRearCameraId != null &&
-                            recording == null &&
+                            camera != null &&
                             !isCapturing,
                         onClick = {
                             if (defaultRearCameraId != null) {
@@ -839,11 +894,12 @@ fun CameraScreen() {
                             activeCameraId == defaultRearCameraId &&
                             kotlin.math.abs(currentZoomRatio - 2f) < 0.08f,
                         enabled = !isFrontCamera &&
+                            camera != null &&
                             activeCameraId == defaultRearCameraId &&
                             zoomState != null &&
                             2f >= minZoom &&
                             2f <= maxZoom &&
-                            recording == null,
+                            !isCapturing,
                         onClick = { animateZoomTo(2f) }
                     )
                 }
@@ -889,9 +945,11 @@ fun CameraScreen() {
                             .clip(CircleShape)
                             .border(5.dp, Color.White, CircleShape)
                             .clickable(
-                                enabled = camera != null &&
-                                    !isCapturing &&
-                                    (mode == CaptureMode.PHOTO || videoAvailable)
+                                enabled = recording != null || (
+                                    camera != null &&
+                                        !isCapturing &&
+                                        (mode == CaptureMode.PHOTO || videoAvailable)
+                                    )
                             ) {
                                 onShutterPressed()
                             }
