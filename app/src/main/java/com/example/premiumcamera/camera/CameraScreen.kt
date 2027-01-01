@@ -741,7 +741,7 @@ fun CameraScreen() {
 
                 Text(
                     text = when {
-                        zoomTransitioning -> "SMOOTH LENS TRANSITION  •  $activeLensLabel"
+                        zoomTransitioning -> "SMOOTH ZOOM RAMP  •  $activeLensLabel"
                         recording != null -> "RECORDING  •  $activeLensLabel"
                         else -> "$activeLensLabel  •  TAP TO FOCUS  •  PINCH TO ZOOM"
                     },
