@@ -1,6 +1,8 @@
 package com.example.premiumcamera.camera
 
 import android.Manifest
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -64,7 +66,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
 import androidx.camera.core.FocusMeteringAction
 import kotlinx.coroutines.Job
@@ -83,6 +85,15 @@ import androidx.compose.animation.core.tween
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
+private fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var current: Context = this
+    while (current is ContextWrapper) {
+        if (current is LifecycleOwner) return current
+        current = current.baseContext
+    }
+    return current as? LifecycleOwner
+}
+
 private enum class CaptureMode {
     PHOTO,
     VIDEO
@@ -91,7 +102,9 @@ private enum class CaptureMode {
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
+    val lifecycleOwner = remember(context) {
+        context.findLifecycleOwner()
+    } ?: error("CameraScreen must be hosted by a LifecycleOwner activity.")
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val previewView = remember(context) {
         PreviewView(context).apply {
