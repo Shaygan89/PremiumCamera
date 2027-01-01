@@ -68,6 +68,8 @@ internal class EncodedMediaSession(
     private var videoDrainThread: Thread? = null
     private var audioWorkerThread: Thread? = null
     private var audioFramesSubmitted = 0L
+    private var audioStartPtsUs: Long? = null
+    @Volatile private var recordingStartNs = 0L
     @Volatile private var workerFailure: Throwable? = null
 
     init {
@@ -183,6 +185,7 @@ internal class EncodedMediaSession(
         try {
             videoCodec.start()
             audioCodec?.start()
+            recordingStartNs = SystemClock.elapsedRealtimeNanos()
             audioRecord?.startRecording()
 
             videoDrainThread = thread(name = "PremiumCamera-VideoDrain", isDaemon = true) {
@@ -344,7 +347,13 @@ internal class EncodedMediaSession(
 
         if (bytesRead > 0) {
             val frames = bytesRead / AUDIO_BYTES_PER_SAMPLE
-            val ptsUs = audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE
+            val durationUs = frames * 1_000_000L / AUDIO_SAMPLE_RATE
+            val firstSamplePtsUs = audioStartPtsUs ?: (
+                ((SystemClock.elapsedRealtimeNanos() - recordingStartNs) / 1_000L) -
+                    durationUs
+                ).coerceAtLeast(0L).also { audioStartPtsUs = it }
+            val ptsUs = firstSamplePtsUs +
+                audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE
             codec.queueInputBuffer(inputIndex, 0, bytesRead, ptsUs, 0)
             audioFramesSubmitted += frames
         } else {
@@ -352,7 +361,9 @@ internal class EncodedMediaSession(
                 inputIndex,
                 0,
                 0,
-                audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE,
+                audioStartPtsUs ?: (
+                    (SystemClock.elapsedRealtimeNanos() - recordingStartNs) / 1_000L
+                    ).coerceAtLeast(0L),
                 0
             )
             if (bytesRead < 0 && !stopping.get()) {
@@ -371,7 +382,8 @@ internal class EncodedMediaSession(
                     index,
                     0,
                     0,
-                    audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE,
+                    (audioStartPtsUs ?: 0L) +
+                        audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE,
                     MediaCodec.BUFFER_FLAG_END_OF_STREAM
                 )
                 return
