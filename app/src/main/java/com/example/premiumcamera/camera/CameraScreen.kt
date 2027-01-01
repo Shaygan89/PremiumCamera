@@ -140,6 +140,7 @@ fun CameraScreen() {
     var useSmoothBackend by remember { mutableStateOf(false) }
     var cameraXUnboundForSmooth by remember { mutableStateOf(false) }
     var smoothBackendReleasing by remember { mutableStateOf(false) }
+    var smoothBackendStarting by remember { mutableStateOf(false) }
     var smoothBackendGeneration by remember { mutableIntStateOf(0) }
 
     val smoothPreviewListener = remember(context) {
@@ -426,7 +427,8 @@ fun CameraScreen() {
         selectedRearCameraId,
         cameraSessionRefresh,
         shouldUseSmoothBackend,
-        smoothBackendReleasing
+        smoothBackendReleasing,
+        smoothBackendStarting
     ) {
         val provider = cameraProvider ?: return@LaunchedEffect
         if (!hasCameraPermission) return@LaunchedEffect
@@ -444,7 +446,7 @@ fun CameraScreen() {
             return@LaunchedEffect
         }
 
-        if (smoothBackendReleasing) return@LaunchedEffect
+        if (smoothBackendReleasing || smoothBackendStarting) return@LaunchedEffect
         val previousSmoothBackend = seamlessBackend
         if (previousSmoothBackend != null) {
             seamlessBackend = null
@@ -657,6 +659,7 @@ fun CameraScreen() {
 
         smoothBackendGeneration += 1
         val generation = smoothBackendGeneration
+        smoothBackendStarting = true
         smoothBackendReady = false
         cameraError = "Starting smooth recording backend…"
 
@@ -698,14 +701,26 @@ fun CameraScreen() {
                 cameraXUnboundForSmooth
             ) {
                 seamlessBackend = createdBackend
+                smoothBackendStarting = false
             } else {
-                createdBackend.release()
+                createdBackend.release {
+                    mainExecutor.execute {
+                        smoothBackendStarting = false
+                        cameraXUnboundForSmooth = false
+                        cameraSessionRefresh += 1
+                    }
+                }
             }
         } catch (error: Throwable) {
             if (generation == smoothBackendGeneration) {
                 smoothBackendReady = false
+                smoothBackendStarting = false
                 cameraError = "Smooth backend initialization failed: " +
                     (error.localizedMessage ?: "unknown error")
+                if (!shouldUseSmoothBackend) {
+                    cameraXUnboundForSmooth = false
+                    cameraSessionRefresh += 1
+                }
             }
         }
     }
