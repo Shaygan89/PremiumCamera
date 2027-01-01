@@ -11,6 +11,7 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.os.Handler
 import android.os.HandlerThread
+import android.util.Log
 import android.util.Size
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
@@ -33,12 +34,20 @@ internal class Camera2LensController(
     private val onFailure: (String, Throwable?) -> Unit
 ) : AutoCloseable {
 
+    companion object {
+        private const val TAG = "PremiumCamera-Camera2"
+    }
+
     private val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val thread = HandlerThread("PremiumCamera-Camera2").apply { start() }
     private val handler = Handler(thread.looper)
     private val executor = Executor { command -> handler.post(command) }
     private val closingContinuations = java.util.IdentityHashMap<CameraDevice, () -> Unit>()
     private val closed = AtomicBoolean(false)
+
+    init {
+        Log.i(TAG, "Controller created; CameraManager IDs=${manager.cameraIdList.joinToString()}")
+    }
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -52,8 +61,13 @@ internal class Camera2LensController(
     private var generation = 0
 
     fun open(cameraId: String) {
+        Log.i(TAG, "open() requested for cameraId=$cameraId")
         handler.post {
-            if (closed.get()) return@post
+            if (closed.get()) {
+                Log.w(TAG, "Ignoring open($cameraId): controller is closed")
+                return@post
+            }
+            Log.i(TAG, "open() executing on Camera2 thread for cameraId=$cameraId")
             if (cameraDevice != null || openPending) {
                 onFailure("A camera is already open. Use switchTo() to change lenses.", null)
                 return@post
@@ -94,7 +108,11 @@ internal class Camera2LensController(
     fun currentCameraId(): String? = currentInfo?.cameraId
 
     private fun openInternal(cameraId: String, isSwitch: Boolean) {
-        if (closed.get()) return
+        Log.i(TAG, "openInternal(cameraId=$cameraId, isSwitch=$isSwitch)")
+        if (closed.get()) {
+            Log.w(TAG, "openInternal ignored: controller is closed")
+            return
+        }
         if (cameraId !in manager.cameraIdList) {
             switchInProgress = false
             onFailure("Camera ID " + cameraId + " is no longer available.", null)
@@ -111,6 +129,12 @@ internal class Camera2LensController(
             return
         }
 
+        Log.i(
+            TAG,
+            "Camera $cameraId characteristics loaded; hardwareLevel=" +
+                characteristics.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+        )
+
         val streamSize = try {
             chooseStreamSize(characteristics)
         } catch (error: Throwable) {
@@ -120,12 +144,16 @@ internal class Camera2LensController(
         }
 
         try {
+            Log.i(TAG, "Selected stream size for camera $cameraId: ${streamSize.width}x${streamSize.height}")
+            Log.d(TAG, "Updating GL SurfaceTexture buffer size")
             compositor.setCameraBufferSize(streamSize.width, streamSize.height)
+            Log.d(TAG, "GL SurfaceTexture buffer size updated; requesting CameraManager.openCamera")
             openPending = true
             manager.openCamera(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
+                        Log.i(TAG, "CameraManager.onOpened(cameraId=$cameraId)")
                         openPending = false
                         if (closed.get()) {
                             closingContinuations[device] = { finishShutdown() }
@@ -141,6 +169,7 @@ internal class Camera2LensController(
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
+                        Log.e(TAG, "CameraManager.onDisconnected(cameraId=$cameraId)")
                         openPending = false
                         if (cameraDevice === device) {
                             cameraDevice = null
@@ -154,6 +183,7 @@ internal class Camera2LensController(
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
+                        Log.e(TAG, "CameraManager.onError(cameraId=$cameraId, error=$error)")
                         openPending = false
                         if (cameraDevice === device) {
                             cameraDevice = null
@@ -173,6 +203,7 @@ internal class Camera2LensController(
                     }
 
                     override fun onClosed(device: CameraDevice) {
+                        Log.i(TAG, "CameraDevice.onClosed(cameraId=${device.id})")
                         closingContinuations.remove(device)?.invoke()
                         if (closed.get() && !openPending && cameraDevice == null) {
                             finishShutdown()
@@ -181,7 +212,9 @@ internal class Camera2LensController(
                 },
                 handler
             )
+            Log.i(TAG, "CameraManager.openCamera request submitted for cameraId=$cameraId")
         } catch (error: Throwable) {
+            Log.e(TAG, "openCamera path failed for cameraId=$cameraId", error)
             openPending = false
             switchInProgress = false
             onFailure("Could not open camera " + cameraId + ".", error)
@@ -197,6 +230,7 @@ internal class Camera2LensController(
         token: Int,
         isSwitch: Boolean
     ) {
+        Log.i(TAG, "configureSession(cameraId=$cameraId, size=${size.width}x${size.height})")
         val surface = compositor.cameraInputSurface
         try {
             val sessionConfiguration = SessionConfiguration(
@@ -205,6 +239,7 @@ internal class Camera2LensController(
                 executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
+                        Log.i(TAG, "CameraCaptureSession.onConfigured(cameraId=$cameraId)")
                         if (closed.get() || token != generation || cameraDevice !== device) {
                             session.close()
                             return
@@ -254,7 +289,9 @@ internal class Camera2LensController(
                                 }
                             }
 
+                            Log.d(TAG, "Submitting repeating capture request for cameraId=$cameraId")
                             session.setRepeatingRequest(requestBuilder.build(), null, handler)
+                            Log.i(TAG, "Repeating capture request accepted for cameraId=$cameraId")
                             captureSession = session
                             val info = OpenedCameraInfo(
                                 cameraId = cameraId,
@@ -276,8 +313,10 @@ internal class Camera2LensController(
                                     queuedCameraId = null
                                 }
                             }
+                            Log.i(TAG, "Camera $cameraId is ready; notifying UI")
                             onOpened(info)
                         } catch (error: Throwable) {
+                            Log.e(TAG, "Could not start preview for cameraId=$cameraId", error)
                             session.close()
                             switchInProgress = false
                             onFailure(
@@ -289,6 +328,7 @@ internal class Camera2LensController(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
+                        Log.e(TAG, "CameraCaptureSession.onConfigureFailed(cameraId=$cameraId)")
                         session.close()
                         switchInProgress = false
                         onFailure(
@@ -302,6 +342,7 @@ internal class Camera2LensController(
             )
             device.createCaptureSession(sessionConfiguration)
         } catch (error: Throwable) {
+            Log.e(TAG, "createCaptureSession failed for cameraId=$cameraId", error)
             switchInProgress = false
             onFailure("Could not configure camera " + cameraId + ".", error)
             closeCurrent {}
@@ -331,6 +372,7 @@ internal class Camera2LensController(
     private fun closeCurrent(afterClosed: () -> Unit) {
         val device = cameraDevice
         val session = captureSession
+        Log.i(TAG, "closeCurrent(device=${device?.id}, sessionPresent=${session != null})")
         cameraDevice = null
         captureSession = null
         currentInfo = null
@@ -358,6 +400,7 @@ internal class Camera2LensController(
             return
         }
 
+        Log.i(TAG, "close() requested")
         handler.post {
             shutdownCallback = afterClosed
             shutdownFinished = false
