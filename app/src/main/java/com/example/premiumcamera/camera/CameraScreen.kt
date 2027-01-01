@@ -263,15 +263,6 @@ fun CameraScreen() {
         }
     }
 
-    val defaultFrontCameraId = remember(cameraProvider) {
-        cameraProvider?.let { provider ->
-            runCatching {
-                Camera2Interop.getCameraId(
-                    provider.getCameraInfo(CameraSelector.DEFAULT_FRONT_CAMERA)
-                )
-            }.getOrNull()
-        }
-    }
     val ultraWideCameraId = remember(systemCameraInventory, defaultRearCameraId) {
         val metadataCandidate = systemCameraInventory
             .filter { it.isBackFacing && it.id != defaultRearCameraId }
@@ -286,7 +277,10 @@ fun CameraScreen() {
             ?.id
     }
 
-    val shouldUseSmoothBackend = mode == CaptureMode.VIDEO && useSmoothBackend
+    // The transition renderer currently targets the two rear sensors. Front video
+    // automatically stays on the Classic CameraX path.
+    val shouldUseSmoothBackend =
+        mode == CaptureMode.VIDEO && useSmoothBackend && !isFrontCamera
     val latestShouldUseSmoothBackend = rememberUpdatedState(shouldUseSmoothBackend)
 
     val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
@@ -630,19 +624,13 @@ fun CameraScreen() {
         smoothPreviewSurface,
         smoothPreviewWidth,
         smoothPreviewHeight,
-        isFrontCamera,
         selectedRearCameraId,
-        defaultRearCameraId,
-        defaultFrontCameraId
+        defaultRearCameraId
     ) {
         if (!shouldUseSmoothBackend || !cameraXUnboundForSmooth) return@LaunchedEffect
 
         val surface = smoothPreviewSurface
-        val targetId = if (isFrontCamera) {
-            defaultFrontCameraId
-        } else {
-            selectedRearCameraId ?: defaultRearCameraId
-        }
+        val targetId = selectedRearCameraId ?: defaultRearCameraId
 
         if (surface == null || !surface.isValid ||
             smoothPreviewWidth <= 0 || smoothPreviewHeight <= 0
@@ -1275,13 +1263,13 @@ fun CameraScreen() {
                     ) {
                         CameraPill(
                             label = "CLASSIC",
-                            selected = !useSmoothBackend,
+                            selected = !useSmoothBackend || isFrontCamera,
                             enabled = !isAnyRecording,
                             onClick = { useSmoothBackend = false }
                         )
                         CameraPill(
                             label = "SMOOTH",
-                            selected = useSmoothBackend,
+                            selected = useSmoothBackend && !isFrontCamera,
                             enabled = !isAnyRecording &&
                                 defaultRearCameraId != null &&
                                 ultraWideCameraId != null,
