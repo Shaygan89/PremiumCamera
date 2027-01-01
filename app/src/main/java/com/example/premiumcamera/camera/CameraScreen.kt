@@ -13,10 +13,12 @@ import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
+import android.view.TextureView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -87,8 +89,10 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -122,6 +126,45 @@ fun CameraScreen() {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+        }
+    }
+
+    val smoothPreviewView = remember(context) { TextureView(context) }
+    var smoothPreviewSurface by remember { mutableStateOf<Surface?>(null) }
+    var smoothPreviewWidth by remember { mutableIntStateOf(0) }
+    var smoothPreviewHeight by remember { mutableIntStateOf(0) }
+    var seamlessBackend by remember { mutableStateOf<SeamlessCameraBackend?>(null) }
+    var smoothBackendReady by remember { mutableStateOf(false) }
+    var smoothRecording by remember { mutableStateOf(false) }
+    var useSmoothBackend by remember { mutableStateOf(false) }
+    var cameraXUnboundForSmooth by remember { mutableStateOf(false) }
+    var smoothBackendReleasing by remember { mutableStateOf(false) }
+    var smoothBackendGeneration by remember { mutableIntStateOf(0) }
+
+    val smoothPreviewListener = remember(context) {
+        object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                smoothPreviewSurface?.release()
+                smoothPreviewSurface = Surface(surfaceTexture)
+                smoothPreviewWidth = width
+                smoothPreviewHeight = height
+            }
+
+            override fun onSurfaceTextureSizeChanged(surfaceTexture: SurfaceTexture, width: Int, height: Int) {
+                smoothPreviewWidth = width
+                smoothPreviewHeight = height
+            }
+
+            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                seamlessBackend?.updatePreviewSurface(null, 0, 0)
+                smoothPreviewSurface?.release()
+                smoothPreviewSurface = null
+                smoothPreviewWidth = 0
+                smoothPreviewHeight = 0
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
         }
     }
 
@@ -160,6 +203,7 @@ fun CameraScreen() {
     var isCapturing by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf<Recording?>(null) }
+    val isAnyRecording = recording != null || smoothRecording
     var latestMediaUri by remember { mutableStateOf<Uri?>(null) }
     var latestMediaMime by remember { mutableStateOf("image/jpeg") }
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
