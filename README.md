@@ -1,43 +1,33 @@
 # PremiumCamera
 
-An Android camera app project built with Kotlin, Jetpack Compose and CameraX.
+Android camera app built with Kotlin, Jetpack Compose and CameraX.
 
-## Current camera features
+## Current features
 
-- Live rear/front camera preview
-- Still photo capture to Pictures/PremiumCamera
-- Video recording to Movies/PremiumCamera
+- Live front/rear camera preview
+- Still photos and video recording
 - Tap-to-focus and pinch-to-zoom
-- **Smooth logarithmic zoom ramps** for the 0.5x, 1x and 2x zoom controls
-- Uses the logical multi-camera zoom path, allowing the device camera HAL to switch physical lenses when supported
-- Reads the active physical camera ID from Camera2 capture results when the device advertises that metadata
-- Still-photo flash and video torch when the active rear camera exposes a flash unit
-- An INFO panel that reports logical/physical camera IDs, focal-length estimates, zoom range, and observed lens switches; the report can be copied
+- Smooth logarithmic digital zoom ramps on a single camera
+- Direct selection of independently addressable rear camera IDs
+- Automatic discovery of rear camera IDs using Camera2 lens-facing and focal-length metadata
+- 0.6x ultra-wide and 1.0x main-lens controls when both cameras are exposed to CameraX
+- Camera2 diagnostics listing all system camera IDs, focal lengths, approximate 35mm-equivalent focal lengths, and concurrent-camera combinations
+- Still-photo flash and video torch
 
-## Smooth lens transition design
+## Lens selection on the Galaxy A56
 
-Quick zoom changes animate the real CameraX zoom ratio over 560 ms. The interpolation is logarithmic so each part of the ramp changes magnification proportionally rather than adding a constant zoom amount. Pinch-to-zoom stays direct for responsive touch control.
+The device's GCam camera list reports a separate rear camera for 0.6x (system ID 2) and another for 1.0x (system ID 0). The default rear CameraX selector previously chose only the main camera, so a 0.5x button could not work by changing zoom ratio: the main camera's reported minimum zoom was 1.0x.
 
-The animation updates the camera control on the already-bound session. It does not rebind the camera between 0.5x and 1x, so photo capture and video recording remain on the same camera session during the ramp.
+PremiumCamera now enumerates system camera IDs and selects a specific rear camera using a CameraX camera filter. The ultra-wide control is labelled 0.6x to reflect the reported GCam field of view, rather than pretending the separate camera is a 0.5x digital zoom value. The main 1.0x control selects the default rear CameraX camera ID.
 
-The physical-lens switch itself remains controlled by the phone's camera HAL. PremiumCamera observes the active physical ID when the device exposes it; it does not claim to force a Samsung-specific lens threshold or run two independent sensor streams.
+## Transition behavior and next step
+
+Selecting 0.6x or 1.0x currently switches the bound camera session. This is necessary because the two lenses are independently addressable camera devices rather than physical members of one exposed logical multi-camera.
+
+A true live crossfade requires both camera streams to run concurrently. The INFO report now includes CameraManager's concurrent-camera ID combinations. If IDs 0 and 2 appear together in one supported combination, the next implementation can investigate a two-stream preview and crossfade. If not, the app must use a single-camera handoff with a short visual transition; it must not assume simultaneous access is supported.
 
 ## Build setup
 
-The existing Gradle wrapper, Android Gradle Plugin, Kotlin, Compose BOM, and dependency catalog versions are retained apart from the AndroidX Core and Lifecycle pins needed for AGP 8.12 / compileSdk 36 compatibility. CameraX dependencies use the existing cameraX version entry in gradle/libs.versions.toml.
+Existing Gradle and version-catalog versions are preserved. AndroidX Core and Lifecycle are pinned for the project's AGP 8.12 / compileSdk 36 configuration.
 
-Open the repository root in Android Studio, sync Gradle, and run on a physical Android device for camera testing.
-
-## Next validation
-
-1. Open the camera and tap INFO.
-2. Confirm whether the rear camera is reported as a logical multi-camera and whether physical camera IDs are listed.
-3. Tap 0.5x, then 1x, and check whether the active physical ID changes.
-4. Repeat while recording video to check whether the recorded file contains the same transition.
-5. Copy the INFO report and include it with any visual glitches or build errors.
-
-If the phone does not expose a logical camera containing both lenses, the next implementation step must use a device-supported Camera2 strategy rather than assuming that a 0.5x zoom ratio will activate the ultra-wide sensor.
-
-## Testing status
-
-The zoom-curve unit tests are included. This source update has not yet been built or exercised on the Galaxy A56 in this session.
+Open the repository in Android Studio, sync Gradle, and run on the target phone. The latest source changes have not yet been built or tested on-device.
