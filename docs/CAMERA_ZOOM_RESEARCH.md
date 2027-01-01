@@ -77,3 +77,12 @@ If the default rear CameraX camera does not expose a logical multi-camera that s
 ## Current testing status
 
 The zoom-curve unit tests are included, and the source is committed. The code has not yet been built or exercised on the Galaxy A56 in this session.
+
+
+## Independent rear camera IDs discovered on the Galaxy A56
+
+The user's GCam camera list reports a separate rear 0.6x camera as system ID 2 and a 1.0x rear camera as system ID 0. PremiumCamera's first CameraX diagnostic only inspected the default rear selector (ID 0), so it incorrectly treated the available zoom range of 1.0x–8.0x as the full rear-camera capability and disabled the 0.5x button.
+
+The implementation now enumerates CameraManager.getCameraIdList(), reads LENS_FACING and focal-length metadata for every system camera, and selects a rear camera by Camera2 ID through CameraX's CameraFilter. The UI presents the ultra-wide as 0.6x and main as 1.0x. It does not label the ultra-wide as 0.5x because the GCam-reported optical field of view is 0.6x.
+
+A genuine simultaneous crossfade is not yet implemented. The diagnostic report includes CameraManager.getConcurrentCameraIds(). If the main and ultra-wide IDs are reported together as a concurrent pair, a two-preview CameraX implementation can be evaluated. Otherwise, a single-camera session handoff is required and should be visually softened without claiming that both sensors are streaming at once.
