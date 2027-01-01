@@ -39,6 +39,7 @@ internal class SeamlessCameraBackend(
 
     private val cameraController: Camera2LensController
     @Volatile private var activeMediaSession: EncodedMediaSession? = null
+    @Volatile private var activeCameraInfo: OpenedCameraInfo? = null
     private var stopInProgress = false
 
     init {
@@ -57,8 +58,17 @@ internal class SeamlessCameraBackend(
         cameraController = Camera2LensController(
             context = appContext,
             compositor = compositor,
-            onOpened = onCameraReady,
-            onFailure = onFailure
+            onOpened = { info ->
+                activeCameraInfo = info
+                compositor.setPreviewRotation(info.sensorOrientation)
+                onCameraReady(info)
+            },
+            onFailure = { message, error ->
+                if (message.startsWith("Camera ") && message.contains("disconnected")) {
+                    activeCameraInfo = null
+                }
+                onFailure(message, error)
+            }
         )
         cameraController.open(initialCameraId)
     }
@@ -101,7 +111,7 @@ internal class SeamlessCameraBackend(
                     height = 1080,
                     frameRate = 30,
                     videoBitRate = 12_000_000,
-                    orientationHint = 90
+                    orientationHint = activeCameraInfo?.sensorOrientation ?: 90
                 ).also { it.start() }
             } catch (error: Throwable) {
                 onError(error)
