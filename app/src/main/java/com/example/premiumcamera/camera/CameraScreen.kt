@@ -252,6 +252,16 @@ fun CameraScreen() {
             }.getOrNull()
         }
     }
+
+    val defaultFrontCameraId = remember(cameraProvider) {
+        cameraProvider?.let { provider ->
+            runCatching {
+                Camera2Interop.getCameraId(
+                    provider.getCameraInfo(CameraSelector.DEFAULT_FRONT_CAMERA)
+                )
+            }.getOrNull()
+        }
+    }
     val ultraWideCameraId = remember(systemCameraInventory, defaultRearCameraId) {
         val metadataCandidate = systemCameraInventory
             .filter { it.isBackFacing && it.id != defaultRearCameraId }
@@ -265,6 +275,8 @@ fun CameraScreen() {
             .firstOrNull { it.isBackFacing && it.id == "2" }
             ?.id
     }
+
+    val shouldUseSmoothBackend = mode == CaptureMode.VIDEO && useSmoothBackend
 
     val startVideoRecording: (Boolean) -> Unit = { includeAudio ->
         val values = ContentValues().apply {
@@ -336,11 +348,52 @@ fun CameraScreen() {
         }
     }
 
+    val startSmoothVideoRecording: (Boolean) -> Unit = { includeAudio ->
+        val backend = seamlessBackend
+        if (!smoothBackendReady || backend == null) {
+            Toast.makeText(
+                context,
+                "Smooth camera backend is not ready yet.",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            backend.startRecording(
+                includeAudio = includeAudio,
+                onStarted = {
+                    mainExecutor.execute {
+                        smoothRecording = true
+                        isRecording = true
+                    }
+                },
+                onError = { error ->
+                    mainExecutor.execute {
+                        smoothRecording = false
+                        isRecording = false
+                        Toast.makeText(
+                            context,
+                            "Smooth recording failed: " +
+                                (error.localizedMessage ?: "unknown error"),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            )
+        }
+    }
+
+    val startSelectedVideoRecording: (Boolean) -> Unit = { includeAudio ->
+        if (shouldUseSmoothBackend) {
+            startSmoothVideoRecording(includeAudio)
+        } else {
+            startVideoRecording(includeAudio)
+        }
+    }
+
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasAudioPermission = granted
-        startVideoRecording(granted)
+        startSelectedVideoRecording(granted)
     }
 
     val latestCamera = rememberUpdatedState(camera)
