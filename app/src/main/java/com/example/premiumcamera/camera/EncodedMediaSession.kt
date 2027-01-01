@@ -211,6 +211,9 @@ internal class EncodedMediaSession(
         if (!finished.compareAndSet(false, true)) return outputUri
 
         stopping.set(true)
+        // Stop AudioRecord from the caller thread so a blocking read in the audio
+        // worker is released and the worker can queue AAC end-of-stream.
+        runCatching { audioRecord?.stop() }
         runCatching { videoCodec.signalEndOfInputStream() }
             .onFailure { workerFailure = workerFailure ?: it }
 
@@ -336,7 +339,7 @@ internal class EncodedMediaSession(
         val bytesRead = recorder.read(
             input,
             input.remaining(),
-            AudioRecord.READ_NON_BLOCKING
+            AudioRecord.READ_BLOCKING
         )
 
         if (bytesRead > 0) {
@@ -352,10 +355,10 @@ internal class EncodedMediaSession(
                 audioFramesSubmitted * 1_000_000L / AUDIO_SAMPLE_RATE,
                 0
             )
-            if (bytesRead < 0) {
+            if (bytesRead < 0 && !stopping.get()) {
                 throw IOException("Microphone capture failed (" + bytesRead + ").")
             }
-            SystemClock.sleep(2)
+            if (bytesRead == 0) SystemClock.sleep(2)
         }
     }
 
