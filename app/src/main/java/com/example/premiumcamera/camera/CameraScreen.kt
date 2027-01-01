@@ -204,10 +204,16 @@ fun CameraScreen() {
         }
     }
     val ultraWideCameraId = remember(systemCameraInventory, defaultRearCameraId) {
-        systemCameraInventory
+        val metadataCandidate = systemCameraInventory
             .filter { it.isBackFacing && it.id != defaultRearCameraId }
             .filter { it.equivalent35mmMm != null }
             .minByOrNull { it.equivalent35mmMm!! }
+            ?.id
+
+        // Some Samsung camera providers omit useful focal-length metadata for a sensor.
+        // GCam's camera list on this device identifies system camera ID 2 as the 0.6x lens.
+        metadataCandidate ?: systemCameraInventory
+            .firstOrNull { it.isBackFacing && it.id == "2" }
             ?.id
     }
 
