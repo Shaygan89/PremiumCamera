@@ -134,6 +134,7 @@ internal class GlFrameCompositor(
     private var transitionStartNs = 0L
     private var frameNumber = 0L
     private var nextFrameDeadlineMs = 0L
+    private var recordingStartUptimeMs = 0L
     private var loopScheduled = false
 
     private val frameLoop = object : Runnable {
@@ -142,7 +143,8 @@ internal class GlFrameCompositor(
             if (closed || !initialized) return
             render()
             if (recording) {
-                nextFrameDeadlineMs += FRAME_INTERVAL_MS
+                nextFrameDeadlineMs = recordingStartUptimeMs +
+                    (frameNumber * 1_000L / frameRate)
                 scheduleFrameLoop()
             }
         }
@@ -222,7 +224,8 @@ internal class GlFrameCompositor(
                 destroySurface(encoderEglSurface)
                 encoderEglSurface = createWindowSurface(surface)
                 frameNumber = 0L
-                nextFrameDeadlineMs = SystemClock.uptimeMillis()
+                recordingStartUptimeMs = SystemClock.uptimeMillis()
+                nextFrameDeadlineMs = recordingStartUptimeMs
                 recording = true
                 scheduleFrameLoop()
             } catch (error: Throwable) {
