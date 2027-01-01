@@ -4,6 +4,7 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureResult
 import android.os.Build
 import androidx.camera.core.CameraInfo
@@ -149,7 +150,7 @@ internal object LensTopologyInspector {
         ) ?: intArrayOf()
 
         val isLogicalMultiCamera = capabilities.contains(
-            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
+            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA
         )
 
         val activePhysicalIdResultSupported =
