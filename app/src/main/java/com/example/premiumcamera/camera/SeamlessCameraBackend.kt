@@ -3,7 +3,6 @@ package com.example.premiumcamera.camera
 import android.content.Context
 import android.net.Uri
 import android.view.Surface
-import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
@@ -12,7 +11,6 @@ import kotlin.concurrent.thread
  * Camera2 -> stable SurfaceTexture -> EGL compositor -> persistent MediaCodec -> MP4.
  *
  * It owns its camera session and must not be used at the same time as CameraX.
- * The caller is responsible for unbinding CameraX before creating this backend.
  */
 internal class SeamlessCameraBackend(
     context: Context,
@@ -27,39 +25,45 @@ internal class SeamlessCameraBackend(
     private val appContext = context.applicationContext
     private val released = AtomicBoolean(false)
     private val operationLock = Any()
+    private val releaseCallbacks = ArrayList<() -> Unit>()
 
     private val compositor = GlFrameCompositor(
-        onError = { error -> onFailure("OpenGL compositor failure: " +
-            (error.message ?: "unknown error"), error) }
+        onError = { error ->
+            onFailure(
+                "OpenGL compositor failure: " + (error.message ?: "unknown error"),
+                error
+            )
+        }
     )
 
     private val cameraController: Camera2LensController
     @Volatile private var activeMediaSession: EncodedMediaSession? = null
-    @Volatile private var stopInProgress = false
+    private var stopInProgress = false
 
     init {
-        compositor.start(
-            previewSurface = previewSurface,
-            previewWidth = previewWidth,
-            previewHeight = previewHeight,
-            previewRotationDegrees = 90
-        )
+        try {
+            compositor.start(
+                previewSurface = previewSurface,
+                previewWidth = previewWidth,
+                previewHeight = previewHeight,
+                previewRotationDegrees = 90
+            )
+        } catch (error: Throwable) {
+            compositor.close()
+            throw error
+        }
+
         cameraController = Camera2LensController(
             context = appContext,
             compositor = compositor,
-            onOpened = { info ->
-                onCameraReady(info)
-            },
-            onFailure = { message, error ->
-                onFailure(message, error)
-            }
+            onOpened = onCameraReady,
+            onFailure = onFailure
         )
         cameraController.open(initialCameraId)
     }
 
     fun switchCamera(cameraId: String) {
-        if (released.get()) return
-        cameraController.switchTo(cameraId)
+        if (!released.get()) cameraController.switchTo(cameraId)
     }
 
     fun updatePreviewSurface(
@@ -68,8 +72,9 @@ internal class SeamlessCameraBackend(
         height: Int,
         rotationDegrees: Int = 90
     ) {
-        if (released.get()) return
-        compositor.updatePreviewSurface(surface, width, height, rotationDegrees)
+        if (!released.get()) {
+            compositor.updatePreviewSurface(surface, width, height, rotationDegrees)
+        }
     }
 
     fun startRecording(
@@ -116,12 +121,9 @@ internal class SeamlessCameraBackend(
     }
 
     /**
-     * Stops EGL frame submission first, then drains both codecs and finalizes the MP4
-     * on a worker thread. The returned URI is ready to open after the callback.
+     * Stops EGL frame submission first, then drains codecs/finalizes MP4 on a worker.
      */
-    fun stopRecording(
-        onCompleted: (Uri?, Throwable?) -> Unit
-    ) {
+    fun stopRecording(onCompleted: (Uri?, Throwable?) -> Unit) {
         val session: EncodedMediaSession
         synchronized(operationLock) {
             session = activeMediaSession ?: run {
@@ -144,58 +146,71 @@ internal class SeamlessCameraBackend(
                 } catch (error: Throwable) {
                     failure = error
                     runCatching { session.close() }
-                } finally {
-                    synchronized(operationLock) {
-                        if (activeMediaSession === session) activeMediaSession = null
-                        stopInProgress = false
-                    }
+                }
+
+                val mustRelease = synchronized(operationLock) {
+                    if (activeMediaSession === session) activeMediaSession = null
+                    stopInProgress = false
+                    released.get()
                 }
                 onCompleted(uri, failure)
+                if (mustRelease) releaseCameraAndGl()
             }
         }
     }
 
     /**
-     * Release in dependency order: finish recording, close Camera2, then destroy EGL.
+     * Release order is recording -> Camera2 device -> EGL. If a user stop is already
+     * draining, shutdown waits for that operation rather than racing it.
      */
     fun release(onCompleted: (() -> Unit)? = null) {
-        if (!released.compareAndSet(false, true)) {
-            onCompleted?.invoke()
+        if (onCompleted != null) {
+            synchronized(operationLock) { releaseCallbacks += onCompleted }
+        }
+        if (!released.compareAndSet(false, true)) return
+
+        val session: EncodedMediaSession?
+        val shouldWait: Boolean
+        synchronized(operationLock) {
+            session = activeMediaSession
+            shouldWait = stopInProgress
+            if (session != null && !shouldWait) stopInProgress = true
+        }
+
+        if (shouldWait) return
+        if (session == null) {
+            releaseCameraAndGl()
             return
         }
 
-        val releaseCameraAndGl = {
-            cameraController.close {
-                compositor.close()
-                onCompleted?.invoke()
-            }
-        }
-
-        val session = activeMediaSession
-        if (session != null && !stopInProgress) {
-            // The backend is being dismissed; a background worker can safely finalize.
-            synchronized(operationLock) {
-                stopInProgress = true
-            }
-            compositor.detachEncoderSurface {
-                thread(name = "PremiumCamera-Release", isDaemon = true) {
-                    try {
-                        session.stopAndFinalize()
-                    } catch (error: Throwable) {
-                        onFailure("Could not finalize the recording during camera shutdown.",
-                            error)
-                        runCatching { session.close() }
-                    } finally {
-                        synchronized(operationLock) {
-                            activeMediaSession = null
-                            stopInProgress = false
-                        }
-                        releaseCameraAndGl()
+        compositor.detachEncoderSurface {
+            thread(name = "PremiumCamera-Release", isDaemon = true) {
+                try {
+                    session.stopAndFinalize()
+                } catch (error: Throwable) {
+                    onFailure(
+                        "Could not finalize the recording during camera shutdown.",
+                        error
+                    )
+                    runCatching { session.close() }
+                } finally {
+                    synchronized(operationLock) {
+                        if (activeMediaSession === session) activeMediaSession = null
+                        stopInProgress = false
                     }
+                    releaseCameraAndGl()
                 }
             }
-        } else {
-            releaseCameraAndGl()
+        }
+    }
+
+    private fun releaseCameraAndGl() {
+        cameraController.close {
+            compositor.close()
+            val callbacks = synchronized(operationLock) {
+                releaseCallbacks.toList().also { releaseCallbacks.clear() }
+            }
+            callbacks.forEach { callback -> runCatching { callback() } }
         }
     }
 
