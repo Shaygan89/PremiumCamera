@@ -64,13 +64,13 @@ Audio is captured continuously with AudioRecord and encoded to AAC. Video frame 
 
 The transition is not described as a live crossfade between two sensors because this device does not advertise simultaneous operation of those camera IDs. Instead, the renderer blends a retained image from the previous lens into the first available frames of the next lens. While waiting for those frames, it continues submitting frames at the encoder cadence. This avoids a timestamp hole and prevents the output from depending on CameraX Recorder's encoder reattachment behavior.
 
-The renderer must account for:
+The renderer accounts for:
 - SurfaceTexture's per-frame transform matrix.
-- Camera sensor orientation and front/rear mirroring.
-- Aspect-ratio crop for preview and encoder targets.
+- Rear-sensor orientation and aspect-ratio crop for preview and encoder targets.
 - EGL presentation timestamps.
-- Camera frame callback races during camera teardown/reopen.
-- A bounded transition timeout; if the new camera never delivers a frame, the controller reports a camera failure and lets the user stop or switch to fallback.
+- Camera frame callbacks during camera teardown/reopen.
+
+Front-facing video is intentionally routed through Classic because front-preview mirroring is not implemented in this experimental renderer. A bounded first-frame timeout after a successful Camera2 session configuration remains a device-validation item.
 
 ## Audio/video muxing
 
