@@ -9,7 +9,7 @@ An Android camera app project built with Kotlin, Jetpack Compose and CameraX.
 - Video recording to Movies/PremiumCamera (microphone permission is requested only when video recording starts)
 - Tap-to-focus and pinch-to-zoom
 - Animated 0.5x / 1x / 2x quick zoom controls when those ratios are supported
-- Torch toggle when the active rear camera exposes a flash unit
+- Still-photo flash and video torch when the active rear camera exposes a flash unit
 - CameraX-managed logical camera zoom; custom physical-lens transitions are not implemented yet
 
 ## Build setup
