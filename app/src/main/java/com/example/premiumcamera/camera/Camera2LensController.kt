@@ -245,14 +245,7 @@ internal class Camera2LensController(
         }
     }
 
-    private fun compositorSurface(): Surface {
-        // The compositor owns this Surface and keeps it alive until backend shutdown.
-        val field = GlFrameCompositor::class.java.getDeclaredField("cameraSurface")
-        field.isAccessible = true
-        return requireNotNull(field.get(compositor) as? Surface) {
-            "The OpenGL camera input Surface is not ready."
-        }
-    }
+    private fun compositorSurface(): Surface = compositor.cameraInputSurface
 
     private fun chooseStreamSize(characteristics: CameraCharacteristics): Size {
         val map = characteristics.get(
