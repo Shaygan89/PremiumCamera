@@ -4,7 +4,6 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
-import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureResult
 import android.os.Build
 import androidx.camera.core.CameraInfo
