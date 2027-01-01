@@ -116,9 +116,7 @@ internal class SeamlessCameraBackend(
                     }
                     session.close()
                     onError(attachError)
-                } else if (released.get()) {
-                    onError(IllegalStateException("Backend was released while starting video."))
-                } else {
+                } else if (!released.get()) {
                     onStarted()
                 }
             }
