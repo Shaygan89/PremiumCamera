@@ -104,6 +104,7 @@ internal class GlFrameCompositor(
 
     private var surfaceTexture: SurfaceTexture? = null
     private var inputSurface: Surface? = null
+    val cameraInputSurface: Surface get() = requireNotNull(inputSurface)
     private var cameraTextureId = 0
     private var snapshotTextureId = 0
     private var snapshotFramebufferId = 0
@@ -564,13 +565,6 @@ internal class GlFrameCompositor(
                 closed = true
                 handler.removeCallbacksAndMessages(null)
                 recording = false
-                destroySurface(previewEglSurface)
-                destroySurface(encoderEglSurface)
-                destroySurface(bootstrapSurface)
-                previewEglSurface = EGL14.EGL_NO_SURFACE
-                encoderEglSurface = EGL14.EGL_NO_SURFACE
-                bootstrapSurface = EGL14.EGL_NO_SURFACE
-
                 makeCurrentOrNothing()
                 if (cameraTextureId != 0) {
                     GLES20.glDeleteTextures(1, intArrayOf(cameraTextureId), 0)
@@ -583,6 +577,12 @@ internal class GlFrameCompositor(
                 }
                 if (program != 0) GLES20.glDeleteProgram(program)
 
+                destroySurface(previewEglSurface)
+                destroySurface(encoderEglSurface)
+                destroySurface(bootstrapSurface)
+                previewEglSurface = EGL14.EGL_NO_SURFACE
+                encoderEglSurface = EGL14.EGL_NO_SURFACE
+                bootstrapSurface = EGL14.EGL_NO_SURFACE
                 runCatching { inputSurface?.release() }
                 runCatching { surfaceTexture?.release() }
                 if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
