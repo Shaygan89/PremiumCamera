@@ -12,6 +12,7 @@ import android.opengl.GLES20
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -132,6 +133,7 @@ internal class GlFrameCompositor(
     private var waitingForNewFrame = false
     private var transitionStartNs = 0L
     private var frameNumber = 0L
+    private var nextFrameDeadlineMs = 0L
     private var loopScheduled = false
 
     private val frameLoop = object : Runnable {
@@ -139,7 +141,10 @@ internal class GlFrameCompositor(
             loopScheduled = false
             if (closed || !initialized) return
             render()
-            if (recording) scheduleFrameLoop()
+            if (recording) {
+                nextFrameDeadlineMs += FRAME_INTERVAL_MS
+                scheduleFrameLoop()
+            }
         }
     }
 
@@ -191,6 +196,7 @@ internal class GlFrameCompositor(
     fun updatePreviewSurface(surface: Surface?, width: Int, height: Int, rotation: Int) {
         handler.post {
             if (!initialized || closed) return@post
+            makeCurrent(bootstrapSurface)
             destroySurface(previewEglSurface)
             previewEglSurface = EGL14.EGL_NO_SURFACE
             previewWidth = width
@@ -211,6 +217,7 @@ internal class GlFrameCompositor(
                 destroySurface(encoderEglSurface)
                 encoderEglSurface = createWindowSurface(surface)
                 frameNumber = 0L
+                nextFrameDeadlineMs = SystemClock.uptimeMillis()
                 recording = true
                 scheduleFrameLoop()
             } catch (error: Throwable) {
@@ -224,6 +231,10 @@ internal class GlFrameCompositor(
     fun detachEncoderSurface(onComplete: (() -> Unit)? = null) {
         handler.post {
             recording = false
+            nextFrameDeadlineMs = 0L
+            handler.removeCallbacks(frameLoop)
+            loopScheduled = false
+            makeCurrent(bootstrapSurface)
             destroySurface(encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
             onComplete?.invoke()
@@ -429,14 +440,7 @@ internal class GlFrameCompositor(
                 transitionStartNs = 0L
             }
 
-            if (previewEglSurface != EGL14.EGL_NO_SURFACE &&
-                previewWidth > 0 && previewHeight > 0
-            ) {
-                drawOutput(
-                    previewEglSurface, previewWidth, previewHeight,
-                    previewRotated, blend, snapshotValid, null
-                )
-            }
+            // Submit the recording frame first so preview-vsync cannot delay the encoder.
             if (recording && encoderEglSurface != EGL14.EGL_NO_SURFACE) {
                 val ptsNs = frameNumber * 1_000_000_000L / frameRate
                 drawOutput(
@@ -444,6 +448,14 @@ internal class GlFrameCompositor(
                     false, blend, snapshotValid, ptsNs
                 )
                 frameNumber++
+            }
+            if (previewEglSurface != EGL14.EGL_NO_SURFACE &&
+                previewWidth > 0 && previewHeight > 0
+            ) {
+                drawOutput(
+                    previewEglSurface, previewWidth, previewHeight,
+                    previewRotated, blend, snapshotValid, null
+                )
             }
         } catch (error: Throwable) {
             onError(error)
@@ -526,7 +538,11 @@ internal class GlFrameCompositor(
     private fun scheduleFrameLoop() {
         if (closed || loopScheduled) return
         loopScheduled = true
-        handler.postDelayed(frameLoop, if (recording) FRAME_INTERVAL_MS else 0L)
+        if (recording) {
+            handler.postAtTime(frameLoop, nextFrameDeadlineMs)
+        } else {
+            handler.post(frameLoop)
+        }
     }
 
     private fun destroySurface(surface: EGLSurface) {
