@@ -81,10 +81,15 @@ internal class SeamlessCameraBackend(
         surface: Surface?,
         width: Int,
         height: Int,
-        rotationDegrees: Int = 90
+        rotationDegrees: Int = 90,
+        onComplete: (() -> Unit)? = null
     ) {
         if (!released.get()) {
-            compositor.updatePreviewSurface(surface, width, height, rotationDegrees)
+            compositor.updatePreviewSurface(
+                surface, width, height, rotationDegrees, onComplete
+            )
+        } else {
+            onComplete?.invoke()
         }
     }
 
