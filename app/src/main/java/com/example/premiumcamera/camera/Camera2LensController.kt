@@ -12,7 +12,6 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Size
-import android.view.Surface
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -24,11 +23,8 @@ internal data class OpenedCameraInfo(
 )
 
 /**
- * Sequential Camera2 controller for independently addressable lenses.
- *
- * This class deliberately opens only one camera at a time. It reuses the same
- * compositor Surface when changing IDs and waits for the previous device's onClosed
- * callback before opening the next one.
+ * Sequential Camera2 controller. It never attempts simultaneous opening of sensors:
+ * the previous device's onClosed callback is observed before the next ID is opened.
  */
 internal class Camera2LensController(
     context: Context,
@@ -46,31 +42,50 @@ internal class Camera2LensController(
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
-    private var currentInfo: OpenedCameraInfo? = null
+    @Volatile private var currentInfo: OpenedCameraInfo? = null
     private var requestedCameraId: String? = null
+    private var openPending = false
+    private var switchInProgress = false
+    private var queuedCameraId: String? = null
+    private var shutdownCallback: (() -> Unit)? = null
+    private var shutdownFinished = false
     private var generation = 0
 
     fun open(cameraId: String) {
         handler.post {
             if (closed.get()) return@post
-            if (cameraDevice != null) {
+            if (cameraDevice != null || openPending) {
                 onFailure("A camera is already open. Use switchTo() to change lenses.", null)
                 return@post
             }
-            openInternal(cameraId)
+            openInternal(cameraId, isSwitch = false)
         }
     }
 
     fun switchTo(cameraId: String) {
         if (closed.get()) return
-        compositor.beginLensTransition {
-            handler.post {
-                if (closed.get()) return@post
-                if (currentInfo?.cameraId == cameraId && cameraDevice != null) return@post
-                requestedCameraId = cameraId
-                generation += 1
-                closeCurrent {
-                    if (!closed.get()) openInternal(cameraId)
+        handler.post {
+            if (closed.get()) return@post
+            queuedCameraId = cameraId
+            if (switchInProgress) return@post
+            if (currentInfo?.cameraId == cameraId && cameraDevice != null) {
+                queuedCameraId = null
+                return@post
+            }
+            switchInProgress = true
+            compositor.beginLensTransition {
+                handler.post {
+                    if (closed.get()) return@post
+                    generation += 1
+                    closeCurrent {
+                        val target = queuedCameraId
+                        queuedCameraId = null
+                        if (target != null && !closed.get()) {
+                            openInternal(target, isSwitch = true)
+                        } else {
+                            switchInProgress = false
+                        }
+                    }
                 }
             }
         }
@@ -78,9 +93,10 @@ internal class Camera2LensController(
 
     fun currentCameraId(): String? = currentInfo?.cameraId
 
-    private fun openInternal(cameraId: String) {
+    private fun openInternal(cameraId: String, isSwitch: Boolean) {
         if (closed.get()) return
         if (cameraId !in manager.cameraIdList) {
+            switchInProgress = false
             onFailure("Camera ID " + cameraId + " is no longer available.", null)
             return
         }
@@ -90,6 +106,7 @@ internal class Camera2LensController(
         val characteristics = try {
             manager.getCameraCharacteristics(cameraId)
         } catch (error: Throwable) {
+            switchInProgress = false
             onFailure("Could not read camera " + cameraId + " characteristics.", error)
             return
         }
@@ -97,56 +114,78 @@ internal class Camera2LensController(
         val streamSize = try {
             chooseStreamSize(characteristics)
         } catch (error: Throwable) {
+            switchInProgress = false
             onFailure("Could not find a supported camera stream size.", error)
             return
         }
 
         try {
             compositor.setCameraBufferSize(streamSize.width, streamSize.height)
+            openPending = true
             manager.openCamera(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(device: CameraDevice) {
-                        if (closed.get() || token != generation ||
-                            requestedCameraId != cameraId
-                        ) {
+                        openPending = false
+                        if (closed.get()) {
+                            closingContinuations[device] = { finishShutdown() }
+                            device.close()
+                            return
+                        }
+                        if (token != generation || requestedCameraId != cameraId) {
                             device.close()
                             return
                         }
                         cameraDevice = device
-                        configureSession(device, cameraId, streamSize, characteristics, token)
+                        configureSession(device, cameraId, streamSize, characteristics, token, isSwitch)
                     }
 
                     override fun onDisconnected(device: CameraDevice) {
+                        openPending = false
                         if (cameraDevice === device) {
                             cameraDevice = null
                             captureSession = null
                             currentInfo = null
                         }
                         device.close()
-                        onFailure("Camera " + cameraId + " disconnected.", null)
+                        switchInProgress = false
+                        if (!closed.get()) onFailure("Camera " + cameraId + " disconnected.", null)
+                        else finishShutdown()
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
+                        openPending = false
                         if (cameraDevice === device) {
                             cameraDevice = null
                             captureSession = null
                             currentInfo = null
                         }
                         device.close()
-                        onFailure("Camera " + cameraId + " failed with Camera2 error " +
-                            error + ".", null)
+                        switchInProgress = false
+                        if (!closed.get()) {
+                            onFailure(
+                                "Camera " + cameraId + " failed with Camera2 error " + error + ".",
+                                null
+                            )
+                        } else {
+                            finishShutdown()
+                        }
                     }
 
                     override fun onClosed(device: CameraDevice) {
-                        val continuation = closingContinuations.remove(device)
-                        continuation?.invoke()
+                        closingContinuations.remove(device)?.invoke()
+                        if (closed.get() && !openPending && cameraDevice == null) {
+                            finishShutdown()
+                        }
                     }
                 },
                 handler
             )
         } catch (error: Throwable) {
+            openPending = false
+            switchInProgress = false
             onFailure("Could not open camera " + cameraId + ".", error)
+            if (closed.get()) finishShutdown()
         }
     }
 
@@ -155,14 +194,14 @@ internal class Camera2LensController(
         cameraId: String,
         size: Size,
         characteristics: CameraCharacteristics,
-        token: Int
+        token: Int,
+        isSwitch: Boolean
     ) {
-        val surface = compositorSurface()
+        val surface = compositor.cameraInputSurface
         try {
-            val output = OutputConfiguration(surface)
             val sessionConfiguration = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
-                listOf(output),
+                listOf(OutputConfiguration(surface)),
                 executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
@@ -172,7 +211,7 @@ internal class Camera2LensController(
                         }
 
                         try {
-                            val request = device.createCaptureRequest(
+                            val requestBuilder = device.createCaptureRequest(
                                 CameraDevice.TEMPLATE_RECORD
                             ).apply {
                                 addTarget(surface)
@@ -180,7 +219,7 @@ internal class Camera2LensController(
 
                                 val afModes = characteristics.get(
                                     CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
-                                ).orEmpty()
+                                ) ?: intArrayOf()
                                 if (afModes.contains(
                                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
                                     )
@@ -193,15 +232,18 @@ internal class Camera2LensController(
 
                                 val aeModes = characteristics.get(
                                     CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
-                                ).orEmpty()
+                                ) ?: intArrayOf()
                                 if (aeModes.contains(CaptureRequest.CONTROL_AE_MODE_ON)) {
-                                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                                    set(
+                                        CaptureRequest.CONTROL_AE_MODE,
+                                        CaptureRequest.CONTROL_AE_MODE_ON
+                                    )
                                 }
 
-                                val stabilization = characteristics.get(
+                                val stabilizationModes = characteristics.get(
                                     CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
-                                ).orEmpty()
-                                if (stabilization.contains(
+                                ) ?: intArrayOf()
+                                if (stabilizationModes.contains(
                                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                                     )
                                 ) {
@@ -210,9 +252,9 @@ internal class Camera2LensController(
                                         CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
                                     )
                                 }
-                            }.build()
+                            }
 
-                            session.setRepeatingRequest(request, null, handler)
+                            session.setRepeatingRequest(requestBuilder.build(), null, handler)
                             captureSession = session
                             val info = OpenedCameraInfo(
                                 cameraId = cameraId,
@@ -225,27 +267,46 @@ internal class Camera2LensController(
                                 )
                             )
                             currentInfo = info
+                            if (isSwitch) {
+                                switchInProgress = false
+                                val queued = queuedCameraId
+                                if (queued != null && queued != cameraId) {
+                                    switchTo(queued)
+                                } else {
+                                    queuedCameraId = null
+                                }
+                            }
                             onOpened(info)
                         } catch (error: Throwable) {
                             session.close()
-                            onFailure("Could not start camera preview for ID " +
-                                cameraId + ".", error)
+                            switchInProgress = false
+                            onFailure(
+                                "Could not start the camera preview for ID " + cameraId + ".",
+                                error
+                            )
+                            closeCurrent {}
                         }
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         session.close()
-                        onFailure("Camera " + cameraId + " rejected the recording preview session.", null)
+                        switchInProgress = false
+                        onFailure(
+                            "Camera " + cameraId + " rejected the preview session at " +
+                                size.width + "x" + size.height + ".",
+                            null
+                        )
+                        closeCurrent {}
                     }
                 }
             )
             device.createCaptureSession(sessionConfiguration)
         } catch (error: Throwable) {
+            switchInProgress = false
             onFailure("Could not configure camera " + cameraId + ".", error)
+            closeCurrent {}
         }
     }
-
-    private fun compositorSurface(): Surface = compositor.cameraInputSurface
 
     private fun chooseStreamSize(characteristics: CameraCharacteristics): Size {
         val map = characteristics.get(
@@ -260,8 +321,9 @@ internal class Camera2LensController(
             it.width <= 1920 && it.height <= 1080 &&
                 it.width.toLong() * 9L == it.height.toLong() * 16L
         }
-        return (candidates.ifEmpty { sizes.filter { it.width <= 1920 && it.height <= 1080 } }
-            .ifEmpty { sizes })
+        return (candidates.ifEmpty {
+            sizes.filter { it.width <= 1920 && it.height <= 1080 }
+        }.ifEmpty { sizes })
             .maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: sizes.first()
     }
@@ -290,10 +352,19 @@ internal class Camera2LensController(
         }
     }
 
-    override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+    fun close(afterClosed: (() -> Unit)? = null) {
+        if (!closed.compareAndSet(false, true)) {
+            afterClosed?.invoke()
+            return
+        }
+
         handler.post {
+            shutdownCallback = afterClosed
+            shutdownFinished = false
             generation += 1
+            queuedCameraId = null
+            switchInProgress = false
+
             val device = cameraDevice
             val session = captureSession
             cameraDevice = null
@@ -302,15 +373,28 @@ internal class Camera2LensController(
             runCatching { session?.stopRepeating() }
             runCatching { session?.abortCaptures() }
             runCatching { session?.close() }
-            if (device == null) {
-                thread.quitSafely()
-            } else {
-                closingContinuations[device] = { thread.quitSafely() }
+
+            if (device != null) {
+                closingContinuations[device] = { finishShutdown() }
                 runCatching { device.close() }.onFailure {
                     closingContinuations.remove(device)
-                    thread.quitSafely()
+                    finishShutdown()
                 }
+            } else if (!openPending) {
+                finishShutdown()
             }
+            // If openCamera() is still pending, onOpened/onError finishes shutdown.
         }
     }
+
+    private fun finishShutdown() {
+        if (shutdownFinished) return
+        shutdownFinished = true
+        val callback = shutdownCallback
+        shutdownCallback = null
+        callback?.invoke()
+        thread.quitSafely()
+    }
+
+    override fun close() = close(null)
 }
