@@ -7,8 +7,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import androidx.camera.core.CameraInfo
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.camera2.interop.Camera2Interop
 
 internal data class PhysicalLensInfo(
     val id: String,
@@ -62,9 +61,8 @@ internal object LensTopologyInspector {
      * Reads the logical camera selected by CameraX and its advertised physical sensors.
      * It only reads public Camera2 metadata; it never opens a second camera device.
      */
-    @OptIn(ExperimentalCamera2Interop::class)
     fun inspect(context: Context, cameraInfo: CameraInfo): LensTopology {
-        val cameraId = Camera2CameraInfo.from(cameraInfo).cameraId
+        val cameraId = Camera2Interop.getCameraId(cameraInfo)
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val characteristics = manager.getCameraCharacteristics(cameraId)
 
