@@ -46,13 +46,28 @@ internal data class PhysicalLensInfo(
         }
 }
 
+internal data class CameraVendorKeyInfo(
+    val cameraId: String,
+    val characteristicsKeys: List<String>,
+    val captureRequestKeys: List<String>,
+    val captureResultKeys: List<String>,
+    val sessionKeys: List<String>
+) {
+    val hasVendorKeys: Boolean
+        get() = characteristicsKeys.isNotEmpty() ||
+            captureRequestKeys.isNotEmpty() ||
+            captureResultKeys.isNotEmpty() ||
+            sessionKeys.isNotEmpty()
+}
+
 internal data class LensTopology(
     val logicalCameraId: String,
     val isLogicalMultiCamera: Boolean,
     val activePhysicalIdResultSupported: Boolean,
     val physicalLenses: List<PhysicalLensInfo>,
     val systemCameras: List<SystemCameraInfo>,
-    val concurrentCameraIdSets: List<Set<String>>
+    val concurrentCameraIdSets: List<Set<String>>,
+    val vendorKeyInfo: List<CameraVendorKeyInfo>
 ) {
     fun labelFor(physicalCameraId: String): String? =
         physicalLenses.firstOrNull { it.id == physicalCameraId }?.displayName
@@ -99,6 +114,27 @@ internal data class LensTopology(
             appendLine("  none reported")
         } else {
             concurrentCameraIdSets.forEach { appendLine("  ${it.joinToString()}") }
+        }
+        appendLine("Samsung / vendor Camera2 metadata keys:")
+        val exposedVendorKeys = vendorKeyInfo.filter { it.hasVendorKeys }
+        if (exposedVendorKeys.isEmpty()) {
+            appendLine("  none exposed through public Camera2 metadata")
+        } else {
+            exposedVendorKeys.forEach { item ->
+                appendLine("  Camera ID ${item.cameraId}:")
+                if (item.characteristicsKeys.isNotEmpty()) {
+                    appendLine("    characteristics: ${item.characteristicsKeys.joinToString()}")
+                }
+                if (item.captureRequestKeys.isNotEmpty()) {
+                    appendLine("    capture requests: ${item.captureRequestKeys.joinToString()}")
+                }
+                if (item.captureResultKeys.isNotEmpty()) {
+                    appendLine("    capture results: ${item.captureResultKeys.joinToString()}")
+                }
+                if (item.sessionKeys.isNotEmpty()) {
+                    appendLine("    session keys: ${item.sessionKeys.joinToString()}")
+                }
+            }
         }
         appendLine("Active physical camera ID: ${activePhysicalCameraId ?: "not reported"}")
         appendLine("Zoom range: ${minZoomRatio ?: "unknown"}x–${maxZoomRatio ?: "unknown"}x")
@@ -185,6 +221,32 @@ internal object LensTopologyInspector {
         }.sortedBy { it.equivalent35mmMm ?: Float.MAX_VALUE }
 
         val systemCameras = inspectAll(context)
+        val vendorKeyInfo = manager.cameraIdList.mapNotNull { systemCameraId ->
+            runCatching {
+                val cameraCharacteristics = manager.getCameraCharacteristics(systemCameraId)
+                fun vendorNames(names: List<String>): List<String> =
+                    names.filterNot { it.startsWith("android.") }.distinct().sorted()
+
+                CameraVendorKeyInfo(
+                    cameraId = systemCameraId,
+                    characteristicsKeys = vendorNames(
+                        cameraCharacteristics.keys.map { it.name }
+                    ),
+                    captureRequestKeys = vendorNames(
+                        cameraCharacteristics.availableCaptureRequestKeys.orEmpty()
+                            .map { it.name }
+                    ),
+                    captureResultKeys = vendorNames(
+                        cameraCharacteristics.availableCaptureResultKeys.orEmpty()
+                            .map { it.name }
+                    ),
+                    sessionKeys = vendorNames(
+                        cameraCharacteristics.availableSessionKeys.orEmpty()
+                            .map { it.name }
+                    )
+                )
+            }.getOrNull()
+        }
         val concurrentSets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching { manager.concurrentCameraIds.map { it.toSet() } }
                 .getOrDefault(emptyList())
@@ -198,7 +260,8 @@ internal object LensTopologyInspector {
             activePhysicalIdResultSupported = activePhysicalIdResultSupported,
             physicalLenses = physicalLenses,
             systemCameras = systemCameras,
-            concurrentCameraIdSets = concurrentSets
+            concurrentCameraIdSets = concurrentSets,
+            vendorKeyInfo = vendorKeyInfo
         )
     }
 }
