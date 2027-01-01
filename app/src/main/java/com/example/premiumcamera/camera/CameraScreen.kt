@@ -1,18 +1,27 @@
 package com.example.premiumcamera.camera
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.view.Surface
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -98,6 +107,7 @@ private enum class CaptureMode {
     VIDEO
 }
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
@@ -150,6 +160,11 @@ fun CameraScreen() {
     var latestMediaUri by remember { mutableStateOf<Uri?>(null) }
     var latestMediaMime by remember { mutableStateOf("image/jpeg") }
     var zoomAnimationJob by remember { mutableStateOf<Job?>(null) }
+    var lensTopology by remember { mutableStateOf<LensTopology?>(null) }
+    var activePhysicalCameraId by remember { mutableStateOf<String?>(null) }
+    var lensSwitchCount by remember { mutableStateOf(0) }
+    var zoomTransitioning by remember { mutableStateOf(false) }
+    var showCameraDiagnostics by remember { mutableStateOf(false) }
 
     val imageCapture = remember {
         ImageCapture.Builder()
@@ -261,6 +276,9 @@ fun CameraScreen() {
         if (!hasCameraPermission) return@LaunchedEffect
 
         camera = null
+        lensTopology = null
+        activePhysicalCameraId = null
+        lensSwitchCount = 0
         cameraError = null
         videoAvailable = false
         flashEnabled = false
@@ -285,28 +303,66 @@ fun CameraScreen() {
             videoCapture.targetRotation = rotation
 
             fun makePreview(): Preview {
-                return Preview.Builder().build().also {
+                val builder = Preview.Builder()
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    @Suppress("DEPRECATION")
+                    Camera2Interop.Extender(builder).setSessionCaptureCallback(
+                        object : CameraCaptureSession.CaptureCallback() {
+                            override fun onCaptureCompleted(
+                                session: CameraCaptureSession,
+                                request: CaptureRequest,
+                                result: TotalCaptureResult
+                            ) {
+                                val physicalId = result.get(
+                                    CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
+                                )
+                                mainExecutor.execute {
+                                    if (physicalId != activePhysicalCameraId) {
+                                        if (
+                                            physicalId != null &&
+                                            activePhysicalCameraId != null
+                                        ) {
+                                            lensSwitchCount += 1
+                                        }
+                                        activePhysicalCameraId = physicalId
+                                    }
+                                }
+                            }
+                        }
+                    )
+                }
+
+                return builder.build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
             }
 
             try {
-                camera = provider.bindToLifecycle(
+                val boundCamera = provider.bindToLifecycle(
                     lifecycleOwner,
                     selector,
                     makePreview(),
                     imageCapture,
                     videoCapture
                 )
+                camera = boundCamera
+                lensTopology = runCatching {
+                    LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
+                }.getOrNull()
                 videoAvailable = true
             } catch (videoBindError: Exception) {
                 provider.unbindAll()
-                camera = provider.bindToLifecycle(
+                val boundCamera = provider.bindToLifecycle(
                     lifecycleOwner,
                     selector,
                     makePreview(),
                     imageCapture
                 )
+                camera = boundCamera
+                lensTopology = runCatching {
+                    LensTopologyInspector.inspect(context, boundCamera.cameraInfo)
+                }.getOrNull()
                 videoAvailable = false
                 cameraError = "Photo mode is ready; this camera configuration rejected video capture."
             }
@@ -354,19 +410,33 @@ fun CameraScreen() {
         val activeCamera = camera ?: return
         val state = zoomState ?: return
         val target = requestedRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        val start = currentZoomRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+        if (kotlin.math.abs(target - start) < 0.005f) return
+
         zoomAnimationJob?.cancel()
         zoomAnimationJob = coroutineScope.launch {
-            val start = currentZoomRatio.coerceIn(state.minZoomRatio, state.maxZoomRatio)
-            val animation = Animatable(start)
-            animation.animateTo(
-                targetValue = target,
-                animationSpec = tween(
-                    durationMillis = 450,
-                    easing = FastOutSlowInEasing
-                )
-            ) {
-                currentZoomRatio = value
-                activeCamera.cameraControl.setZoomRatio(value)
+            zoomTransitioning = true
+            try {
+                val progress = Animatable(0f)
+                progress.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = 560,
+                        easing = FastOutSlowInEasing
+                    )
+                ) {
+                    val requestedZoom = SmoothZoomCurve.ratioAt(
+                        startRatio = start,
+                        targetRatio = target,
+                        progress = value
+                    )
+                    currentZoomRatio = requestedZoom
+                    // This updates the same CameraX session used by preview, photo and video.
+                    // A logical multi-camera HAL can change its active physical sensor mid-ramp.
+                    activeCamera.cameraControl.setZoomRatio(requestedZoom)
+                }
+            } finally {
+                zoomTransitioning = false
             }
         }
     }
@@ -446,6 +516,21 @@ fun CameraScreen() {
 
     val minZoom = zoomState?.minZoomRatio ?: 1f
     val maxZoom = zoomState?.maxZoomRatio ?: 1f
+    val activeLensLabel = when {
+        isFrontCamera -> "FRONT CAMERA"
+        activePhysicalCameraId != null -> lensTopology
+            ?.labelFor(activePhysicalCameraId!!)
+            ?: "PHYSICAL $activePhysicalCameraId"
+        lensTopology?.isLogicalMultiCamera == true -> "LOGICAL CAMERA · AUTO LENS"
+        lensTopology != null -> "SINGLE CAMERA · DIGITAL ZOOM"
+        else -> "DETECTING CAMERA"
+    }
+    val cameraDiagnosticReport = lensTopology?.toDiagnosticReport(
+        activePhysicalCameraId = activePhysicalCameraId,
+        minZoomRatio = zoomState?.minZoomRatio,
+        maxZoomRatio = zoomState?.maxZoomRatio,
+        lensSwitchCount = lensSwitchCount
+    ) ?: "Camera2 lens metadata is not available yet."
 
     if (!hasCameraPermission) {
         Box(
@@ -559,6 +644,12 @@ fun CameraScreen() {
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CameraPill(
+                            label = "INFO",
+                            selected = showCameraDiagnostics,
+                            enabled = camera != null,
+                            onClick = { showCameraDiagnostics = !showCameraDiagnostics }
+                        )
+                        CameraPill(
                             label = if (flashEnabled) "FLASH ON" else "FLASH",
                             selected = flashEnabled,
                             enabled = !isFrontCamera && camera?.cameraInfo?.hasFlashUnit() == true,
@@ -580,12 +671,81 @@ fun CameraScreen() {
                     )
                 }
 
+                if (showCameraDiagnostics) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color(0xDD101216))
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            "LENS HANDOFF DIAGNOSTICS",
+                            color = Color(0xFFE7B86B),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                        Text(
+                            "Active: $activeLensLabel",
+                            color = Color.White,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            "Zoom: ${String.format(Locale.US, "%.2f", currentZoomRatio)}x  ·  " +
+                                "Range: ${String.format(Locale.US, "%.2f", minZoom)}–" +
+                                "${String.format(Locale.US, "%.2f", maxZoom)}x",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            "Physical ID: ${activePhysicalCameraId ?: "not reported"}  ·  " +
+                                "Switches: $lensSwitchCount",
+                            color = Color.White.copy(alpha = 0.8f),
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            cameraDiagnosticReport,
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 10.sp
+                        )
+                        CameraPill(
+                            label = "COPY REPORT",
+                            selected = false,
+                            enabled = lensTopology != null,
+                            onClick = {
+                                val clipboard = context.getSystemService(
+                                    Context.CLIPBOARD_SERVICE
+                                ) as ClipboardManager
+                                clipboard.setPrimaryClip(
+                                    ClipData.newPlainText(
+                                        "PremiumCamera lens diagnostics",
+                                        cameraDiagnosticReport
+                                    )
+                                )
+                                Toast.makeText(
+                                    context,
+                                    "Lens report copied",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.weight(1f))
 
                 Text(
-                    text = if (recording != null) "Recording video" else "Tap to focus  •  Pinch to zoom",
-                    color = Color.White.copy(alpha = 0.75f),
-                    fontSize = 11.sp,
+                    text = when {
+                        zoomTransitioning -> "SMOOTH LENS TRANSITION  •  $activeLensLabel"
+                        recording != null -> "RECORDING  •  $activeLensLabel"
+                        else -> "$activeLensLabel  •  TAP TO FOCUS  •  PINCH TO ZOOM"
+                    },
+                    color = if (zoomTransitioning) Color(0xFFE7B86B) else
+                        Color.White.copy(alpha = 0.75f),
+                    fontSize = 10.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -602,7 +762,8 @@ fun CameraScreen() {
                             label = String.format(Locale.US, "%.1fx", target),
                             selected = kotlin.math.abs(currentZoomRatio - target) < 0.08f,
                             enabled = zoomState != null &&
-                                target >= minZoom && target <= maxZoom,
+                                target >= minZoom - 0.01f &&
+                                target <= maxZoom + 0.01f,
                             onClick = { animateZoomTo(target) }
                         )
                     }
