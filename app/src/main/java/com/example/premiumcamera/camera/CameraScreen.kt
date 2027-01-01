@@ -416,7 +416,7 @@ fun CameraScreen() {
         if (mode == CaptureMode.PHOTO) {
             takePhoto()
         } else {
-            if (isRecording) {
+            if (recording != null) {
                 recording?.stop()
             } else if (hasAudioPermission) {
                 startVideoRecording(true)
@@ -533,7 +533,7 @@ fun CameraScreen() {
                             letterSpacing = 1.6.sp
                         )
                         Text(
-                            if (isRecording) "RECORDING" else "LIVE VIEWFINDER",
+                            if (recording != null) "RECORDING" else "LIVE VIEWFINDER",
                             color = if (isRecording) Color(0xFFFF625E) else Color.White.copy(alpha = 0.65f),
                             fontSize = 10.sp,
                             letterSpacing = 1.2.sp
@@ -545,12 +545,6 @@ fun CameraScreen() {
                             selected = flashEnabled,
                             enabled = !isFrontCamera && camera?.cameraInfo?.hasFlashUnit() == true,
                             onClick = { flashEnabled = !flashEnabled }
-                        )
-                        CameraPill(
-                            label = "FLIP",
-                            selected = false,
-                            enabled = !isRecording,
-                            onClick = { isFrontCamera = !isFrontCamera }
                         )
                     }
                 }
@@ -571,7 +565,7 @@ fun CameraScreen() {
                 Spacer(modifier = Modifier.weight(1f))
 
                 Text(
-                    text = if (isRecording) "Recording video" else "Tap to focus  •  Pinch to zoom",
+                    text = if (recording != null) "Recording video" else "Tap to focus  •  Pinch to zoom",
                     color = Color.White.copy(alpha = 0.75f),
                     fontSize = 11.sp,
                     textAlign = TextAlign.Center,
@@ -606,13 +600,13 @@ fun CameraScreen() {
                     CameraPill(
                         label = "PHOTO",
                         selected = mode == CaptureMode.PHOTO,
-                        enabled = !isRecording,
+                        enabled = recording == null,
                         onClick = { mode = CaptureMode.PHOTO }
                     )
                     CameraPill(
                         label = "VIDEO",
                         selected = mode == CaptureMode.VIDEO,
-                        enabled = !isRecording && videoAvailable,
+                        enabled = recording == null && videoAvailable,
                         onClick = { mode = CaptureMode.VIDEO }
                     )
                 }
@@ -660,7 +654,7 @@ fun CameraScreen() {
                     CameraPill(
                         label = if (isFrontCamera) "FRONT" else "REAR",
                         selected = false,
-                        enabled = !isRecording,
+                        enabled = recording == null,
                         onClick = { isFrontCamera = !isFrontCamera }
                     )
                 }
